@@ -49,6 +49,11 @@ class Plugin:
         if self.server is None:
             return
         decky.logger.info("Unloading PocketScope")
+        # Synchronous first: Decky 3.3.1 may never resume this coroutine after
+        # its first real await (its plugin socket loop spins once the loader
+        # closes it), so the idle lock, extractor processes and jobs.json are
+        # dealt with before awaiting anything.
+        self.server.jobs.shutdown_now()
         try:
             # Decky SIGKILLs a plugin still alive 5 s after the stop request.
             await asyncio.wait_for(self.server.stop(), timeout=4.0)

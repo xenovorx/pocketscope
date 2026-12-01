@@ -376,6 +376,13 @@ class JobManager:
             if job.get("status") in ACTIVE_STATUSES:
                 changed = True
                 self._recover(job, now)
+            cleanup = job.pop("_cleanup", None)
+            if job.get("status") in FINISHED_STATUSES and isinstance(cleanup, str):
+                # Left by shutdown_now(): the staging dir of a job stopped at unload.
+                changed = True
+                self._remove_cleanup_dir(cleanup)
+            elif cleanup is not None:
+                job["_cleanup"] = cleanup
         self._prune()
         if changed:
             self._save_now()
@@ -776,19 +783,46 @@ class JobManager:
         if rt is not None and rt.task is not None:
             await asyncio.gather(rt.task, return_exceptions=True)
 
-    async def shutdown(self, timeout: float = 2.0) -> None:
-        """Stop every running job (marked ``interrupted``) and release the inhibitor."""
+    def shutdown_now(self) -> None:
+        """Synchronous part of unload: everything that must happen even if the
+        event loop never runs again.
+
+        Decky 3.3.1's plugin-side socket loop busy-spins once the loader closes
+        the socket during a stop, so after ``_unload``'s first real ``await``
+        nothing else may run before the SIGKILL 5 s later. So: drop the idle
+        lock, kill extractor process groups, mark running jobs ``interrupted``
+        and save, all without awaiting. Staging dirs stay listed in
+        ``_cleanup`` and are removed by the next start.
+        """
         self._shutting_down = True
-        started = time.monotonic()
         if self.inhibitor is not None:
             self.inhibitor.release_now()
-        tasks = []
+        now = time.time()
         for job_id, rt in list(self._runtime.items()):
             rt.ctx.cancel_event.set()
             if rt.pgid:
                 kill_process_group(rt.pgid, signal.SIGKILL)
-            if rt.task is not None:
-                tasks.append(rt.task)
+            job = self._jobs.get(job_id)
+            if job is not None and job.get("status") in ACTIVE_STATUSES:
+                job.update(
+                    status="interrupted",
+                    error="PocketScope stopped while this job was running",
+                    finished_at=now,
+                    updated_at=now,
+                    speed_bps=0,
+                    eta_s=None,
+                )
+                job.pop("_pid", None)
+                job.pop("_proc", None)
+        for job_id in list(self._log_buf):
+            self._flush_log(job_id)
+        self._save_now()
+
+    async def shutdown(self, timeout: float = 2.0) -> None:
+        """Stop every running job (marked ``interrupted``) and release the inhibitor."""
+        started = time.monotonic()
+        self.shutdown_now()
+        tasks = [rt.task for rt in self._runtime.values() if rt.task is not None]
         if tasks:
             self.logger.info("Stopping %d running job(s)", len(tasks))
             done, pending = await asyncio.wait(tasks, timeout=timeout)

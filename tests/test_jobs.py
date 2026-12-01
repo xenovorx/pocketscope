@@ -264,6 +264,43 @@ class TestJobManager(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(jm.get(j2["id"])["status"], "cancelled")
         self.assertFalse(jm.cancel(j2["id"]))
 
+    async def test_shutdown_now_is_synchronous_and_next_start_cleans_up(self) -> None:
+        inh = IdleInhibitor(command=[sys.executable, "-c", "import time; time.sleep(60)"])
+        jm = JobManager(self.dir, inhibitor=inh)
+        staging = self.dir / ".pocketscope-extract-xyz"
+        staging.mkdir()
+        child = subprocess.Popen(["sleep", "60"], start_new_session=True)
+
+        async def runner(ctx):
+            ctx.update(_cleanup=str(staging))
+            ctx.attach_process(child.pid, "sleep")
+            ctx.log("half way")
+            await asyncio.sleep(3600)
+
+        j = jm.start("extract", "big", runner)
+        await inh.wait_idle()
+        await asyncio.sleep(0.02)
+        self.assertTrue(inh.active)
+        inh_pid = inh._proc.pid
+
+        jm.shutdown_now()  # no awaiting: simulates a loop that never runs again
+        child.wait(timeout=5)
+        await _wait_for(lambda: _pid_gone(inh_pid))
+        saved = json.loads((self.dir / "jobs.json").read_text())["jobs"][0]
+        self.assertEqual(saved["status"], "interrupted")
+        self.assertEqual(saved["_cleanup"], str(staging))
+        self.assertNotIn("_pid", saved)
+        self.assertIn("half way", (self.dir / "job-logs" / f"{j['id']}.log").read_text())
+        self.assertTrue(staging.exists())
+
+        jm2 = JobManager(self.dir)  # next plugin start
+        self.assertFalse(staging.exists())
+        self.assertEqual(jm2.get(j["id"])["status"], "interrupted")
+        self.assertNotIn("_cleanup", json.loads((self.dir / "jobs.json").read_text())["jobs"][0])
+        for rt in list(jm._runtime.values()):
+            rt.task.cancel()
+        await asyncio.sleep(0)
+
     async def test_shutdown_marks_interrupted(self) -> None:
         jm = JobManager(self.dir)
 
