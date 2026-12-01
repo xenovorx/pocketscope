@@ -19,6 +19,7 @@
       </div>
     </div>
     <div class="topbar-actions">
+      <button id="jobs-pill" class="pill pill-jobs" type="button" aria-haspopup="dialog" hidden>Jobs</button>
       <span id="conn-pill" class="pill pill-wait">Connecting</span>
       <button id="logout-btn" class="btn-ghost" type="button">Log out</button>
     </div>
@@ -64,14 +65,6 @@
         <div class="progress-track"><div id="fs-upload-bar" class="progress-fill"></div></div>
       </div>
 
-      <div id="fs-job-banner" class="card progress-card" hidden>
-        <div class="progress-head">
-          <span id="fs-job-label">Extracting…</span>
-          <span id="fs-job-pct">0%</span>
-        </div>
-        <div class="progress-track"><div id="fs-job-bar" class="progress-fill"></div></div>
-      </div>
-
       <div id="fs-error" class="card error-banner" hidden></div>
       <div id="fs-list" class="card fs-list"></div>
     </section>
@@ -83,6 +76,20 @@
           <button id="fs-sheet-close" class="btn-ghost" type="button">Close</button>
         </div>
         <div id="fs-sheet-body" class="sheet-body"></div>
+      </div>
+    </div>
+
+    <div id="jobs-backdrop" class="sheet-backdrop" hidden>
+      <div class="sheet jobs-sheet" role="dialog" aria-modal="true" aria-labelledby="jobs-title">
+        <div class="sheet-head">
+          <h3 id="jobs-title">Jobs</h3>
+          <div class="jobs-head-actions">
+            <button id="jobs-clear" class="btn-ghost" type="button">Clear finished</button>
+            <button id="jobs-close" class="btn-ghost" type="button">Close</button>
+          </div>
+        </div>
+        <p class="jobs-note">Jobs keep running on the console when you lock the phone or close this page.</p>
+        <div id="jobs-list" class="jobs-list"></div>
       </div>
     </div>
 

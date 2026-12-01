@@ -31,6 +31,8 @@ interface PocketScopeState {
   has_pin: boolean;
   clients: number;
   monitor_clients?: number;
+  active_jobs?: number;
+  top_job?: { title: string; percent: number } | null;
   token_epoch?: number;
 }
 
@@ -226,11 +228,16 @@ function Content() {
     }
   };
 
+  const jobsText = state?.active_jobs
+    ? state.top_job
+      ? ` · 1 job ${state.top_job.percent}%`
+      : ` · ${state.active_jobs} jobs`
+    : "";
   const statusText = state
     ? state.running
       ? `Running on :${state.port} · ${state.clients} connected${
           state.monitor_clients ? ` · ${state.monitor_clients} monitoring` : ""
-        }`
+        }${jobsText}`
       : `Stopped${state.error ? `: ${state.error}` : ""}`
     : "Loading…";
 

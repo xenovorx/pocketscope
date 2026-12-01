@@ -76,17 +76,21 @@ class TestArchiveExtraction(unittest.IsolatedAsyncioTestCase):
         job_id = (await r.json())["job"]["id"]
         job = await self._wait_job(job_id)
         self.assertEqual(job["status"], "done")
+        self.assertEqual(job["name"], "pack.zip")
+        self.assertEqual(job["target"], "pack")
+        self.assertEqual(job["files_total"], 2)
+        self.assertEqual(job["percent"], 100)
         self.assertEqual((self.root_dir / "pack" / "sub" / "hello.txt").read_text(encoding="utf-8"), "world")
         self.assertEqual((self.root_dir / "pack" / "top.txt").read_text(encoding="utf-8"), "ok")
 
-        # Verify WS got extract_job frames
+        # Verify WS got job_update frames
         seen_done = False
         while True:
             try:
                 msg = await asyncio.wait_for(ws.receive_json(), timeout=0.3)
             except asyncio.TimeoutError:
                 break
-            if msg.get("type") == "extract_job" and msg["job"]["id"] == job_id and msg["job"]["status"] == "done":
+            if msg.get("type") == "job_update" and msg["job"]["id"] == job_id and msg["job"]["status"] == "done":
                 seen_done = True
                 break
         self.assertTrue(seen_done)

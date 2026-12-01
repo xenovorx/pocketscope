@@ -41,6 +41,7 @@ class SettingsStore:
             "pin_hash": "",
             "selected_ip": "",
             "roots": [],
+            "inhibit_sleep": True,
         }
 
     def load(self) -> dict[str, Any]:

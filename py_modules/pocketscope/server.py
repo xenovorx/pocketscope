@@ -19,6 +19,7 @@ from .archives import ArchiveJobManager
 from .clipboard import ClipboardBridge, ClipboardError
 from .auth import PinRateLimiter, SessionSigner, SettingsStore, is_same_origin
 from .files import FileError, FileManager
+from .jobs import IdleInhibitor, JobManager
 from .net import list_interfaces
 from .telemetry import TelemetryCollector, TelemetryHub
 from .uinput_hid import InputError, VirtualInput
@@ -110,13 +111,23 @@ class PocketScopeServer:
         telemetry: TelemetryHub | None = None,
         virtual_input: VirtualInput | None = None,
         clipboard: ClipboardBridge | None = None,
+        jobs: JobManager | None = None,
     ) -> None:
         self.settings = settings
         self.pwa_dir = Path(pwa_dir)
         self.logger = logger or logging.getLogger("pocketscope")
         self.rate_limiter = PinRateLimiter(max_attempts=5, window_seconds=60.0)
         self.files = file_manager or FileManager(settings=self.settings)
-        self.archives = ArchiveJobManager(self.files)
+        self.jobs = jobs or JobManager(
+            self.settings.dir,
+            logger=self.logger,
+            inhibitor=IdleInhibitor(
+                enabled=lambda: bool(self.settings.data.get("inhibit_sleep", True)),
+                logger=self.logger,
+            ),
+        )
+        self.jobs.add_listener(self._push_job)
+        self.archives = ArchiveJobManager(self.files, self.jobs)
         self.telemetry = telemetry or TelemetryHub(
             TelemetryCollector(storage_paths=self._storage_paths, logger=self.logger),
             logger=self.logger,
@@ -154,6 +165,11 @@ class PocketScopeServer:
         app.router.add_post("/api/fs/delete", self._handle_fs_delete)
         app.router.add_post("/api/fs/extract", self._handle_fs_extract)
         app.router.add_get("/api/fs/jobs/{job_id}", self._handle_fs_job)
+        app.router.add_get("/api/jobs", self._handle_jobs_list)
+        app.router.add_get("/api/jobs/{job_id}", self._handle_job_get)
+        app.router.add_get("/api/jobs/{job_id}/log", self._handle_job_log)
+        app.router.add_post("/api/jobs/{job_id}/cancel", self._handle_job_cancel)
+        app.router.add_delete("/api/jobs/{job_id}", self._handle_job_delete)
         app.router.add_get("/api/input/status", self._handle_input_status)
         app.router.add_post("/api/input/text", self._handle_input_text)
         app.router.add_post("/api/input/key", self._handle_input_key)
@@ -437,11 +453,7 @@ class PocketScopeServer:
             root_id = str(body.get("root", ""))
             rel_path = str(body.get("path", ""))
             mode = str(body.get("mode", "folder"))
-
-            async def on_update(job: dict[str, Any]) -> None:
-                await self.broadcast_ws({"type": "extract_job", "job": job})
-
-            job = await self.archives.start_extract(root_id, rel_path, mode=mode, on_update=on_update)
+            job = await self.archives.start_extract(root_id, rel_path, mode=mode)
             return web.json_response({"job": job}, status=202, headers={"Cache-Control": "no-store"})
         except FileError as exc:
             return web.json_response({"error": exc.message}, status=exc.status)
@@ -452,6 +464,47 @@ class PocketScopeServer:
         if not job:
             return web.json_response({"error": "Job not found"}, status=404)
         return web.json_response({"job": job}, headers={"Cache-Control": "no-store"})
+
+    async def _push_job(self, job: dict[str, Any]) -> None:
+        await self.broadcast_ws({"type": "job_update", "job": job, "active": self.jobs.active_count})
+
+    async def _handle_jobs_list(self, _request: web.Request) -> web.StreamResponse:
+        return web.json_response(
+            {"jobs": self.jobs.list(), "active": self.jobs.active_count},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def _handle_job_get(self, request: web.Request) -> web.StreamResponse:
+        job = self.jobs.get(request.match_info.get("job_id", ""))
+        if not job:
+            return web.json_response({"error": "Job not found"}, status=404)
+        return web.json_response({"job": job}, headers={"Cache-Control": "no-store"})
+
+    async def _handle_job_log(self, request: web.Request) -> web.StreamResponse:
+        raw_tail = request.query.get("tail", "200")
+        tail = int(raw_tail) if raw_tail.isdigit() else 200
+        lines = self.jobs.read_log(request.match_info.get("job_id", ""), tail=tail)
+        if lines is None:
+            return web.json_response({"error": "Job not found"}, status=404)
+        return web.json_response({"lines": lines}, headers={"Cache-Control": "no-store"})
+
+    async def _handle_job_cancel(self, request: web.Request) -> web.StreamResponse:
+        job_id = request.match_info.get("job_id", "")
+        if self.jobs.get(job_id) is None:
+            return web.json_response({"error": "Job not found"}, status=404)
+        if not self.jobs.cancel(job_id):
+            return web.json_response({"error": "Job is not running"}, status=409)
+        return web.json_response({"ok": True, "job": self.jobs.get(job_id)}, headers={"Cache-Control": "no-store"})
+
+    async def _handle_job_delete(self, request: web.Request) -> web.StreamResponse:
+        job_id = request.match_info.get("job_id", "")
+        try:
+            removed = self.jobs.remove(job_id)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=409)
+        if not removed:
+            return web.json_response({"error": "Job not found"}, status=404)
+        return web.json_response({"ok": True}, headers={"Cache-Control": "no-store"})
 
     @staticmethod
     async def _input_body(request: web.Request) -> dict[str, Any]:
@@ -627,9 +680,12 @@ class PocketScopeServer:
         self.last_error = ""
         self.logger.info("PocketScope listening on 0.0.0.0:%s", self.settings.port)
 
-    async def stop(self) -> None:
-        """Close all WebSocket clients and clean up AppRunner within Decky unload timeout."""
-        await self.archives.cancel_all()
+    async def stop(self, stop_jobs: bool = True) -> None:
+        """Close all WebSocket clients and clean up AppRunner within Decky unload timeout.
+
+        ``stop_jobs=False`` (port change) keeps background jobs running."""
+        if stop_jobs:
+            await self.jobs.shutdown()
         await self.close_all_clients()
         await self.input.close()
         runner = self._runner
@@ -646,7 +702,7 @@ class PocketScopeServer:
         """Stop server, persist new port, and restart."""
         old_port = self.settings.port
         self.settings.set_port(new_port)
-        await self.stop()
+        await self.stop(stop_jobs=False)
         await self.start()
         if not self.running and old_port != self.settings.port:
             self.logger.warning("Port %s failed; keeping error reported to UI", new_port)
@@ -665,6 +721,10 @@ class PocketScopeServer:
         if selected_ip not in ips:
             selected_ip = ips[0] if ips else ""
 
+        active = self.jobs.active_jobs()
+        top_job = (
+            {"title": active[0]["title"], "percent": active[0]["percent"]} if len(active) == 1 else None
+        )
         pair_url = f"http://{selected_ip}:{self.settings.port}/pair?t={self.settings.token}" if selected_ip else ""
         return {
             "version": __version__,
@@ -678,5 +738,7 @@ class PocketScopeServer:
             "has_pin": bool(self.settings.data.get("pin_hash")),
             "clients": len(self._ws_clients),
             "monitor_clients": self.telemetry.subscriber_count,
+            "active_jobs": len(active),
+            "top_job": top_job,
             "token_epoch": self.settings.token_epoch,
         }

@@ -21,10 +21,6 @@
   const fsUploadLabel = document.getElementById("fs-upload-label");
   const fsUploadPct = document.getElementById("fs-upload-pct");
   const fsUploadBar = document.getElementById("fs-upload-bar");
-  const fsJobBanner = document.getElementById("fs-job-banner");
-  const fsJobLabel = document.getElementById("fs-job-label");
-  const fsJobPct = document.getElementById("fs-job-pct");
-  const fsJobBar = document.getElementById("fs-job-bar");
   const fsError = document.getElementById("fs-error");
   const fsList = document.getElementById("fs-list");
   const sheetBackdrop = document.getElementById("fs-sheet-backdrop");
@@ -39,8 +35,6 @@
     path: "",
     roots: [],
     loaded: false,
-    activeJobId: "",
-    jobPollTimer: null,
   };
 
   function setPill(state, text) {
@@ -326,36 +320,6 @@
     });
   }
 
-  function updateExtractJobUI(job) {
-    if (!job || (fsState.activeJobId && job.id !== fsState.activeJobId)) return;
-    fsJobBanner.hidden = false;
-    const pct = Number.isFinite(job.percent) ? job.percent : 0;
-    fsJobPct.textContent = `${pct}%`;
-    fsJobBar.style.width = `${pct}%`;
-
-    if (job.status === "running") {
-      fsJobLabel.textContent = `Extracting ${job.name} (${job.files_done}/${job.files_total || "?"})`;
-      return;
-    }
-
-    if (fsState.jobPollTimer) {
-      window.clearInterval(fsState.jobPollTimer);
-      fsState.jobPollTimer = null;
-    }
-    fsState.activeJobId = "";
-
-    if (job.status === "done") {
-      fsJobLabel.textContent = `Extracted ${job.name} → ${job.target}`;
-      void loadDir(fsState.root, fsState.path);
-      window.setTimeout(() => {
-        if (!fsState.activeJobId) fsJobBanner.hidden = true;
-      }, 3500);
-    } else {
-      fsJobBanner.hidden = true;
-      showFsError(job.error || "Extraction failed");
-    }
-  }
-
   async function startExtract(rel, mode) {
     showFsError("");
     try {
@@ -364,24 +328,366 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ root: fsState.root, path: rel, mode }),
       });
-      const job = data.job;
-      fsState.activeJobId = job.id;
-      updateExtractJobUI(job);
-
-      if (fsState.jobPollTimer) window.clearInterval(fsState.jobPollTimer);
-      fsState.jobPollTimer = window.setInterval(async () => {
-        if (!fsState.activeJobId) return;
-        try {
-          const poll = await apiJson(`/api/fs/jobs/${encodeURIComponent(fsState.activeJobId)}`);
-          updateExtractJobUI(poll.job);
-        } catch {
-          // Ignore transient poll errors
-        }
-      }, 750);
+      jobsState.watched.add(data.job.id);
+      upsertJob(data.job);
     } catch (err) {
       showFsError(err.message);
     }
   }
+
+  // ---------------------------------------------------------------------
+  // Jobs drawer: background jobs live on the console (jobs.json), so the
+  // phone can lock, reload or switch tabs and pick the state up again.
+  // ---------------------------------------------------------------------
+  const jobsPill = document.getElementById("jobs-pill");
+  const jobsBackdrop = document.getElementById("jobs-backdrop");
+  const jobsList = document.getElementById("jobs-list");
+  const jobsClear = document.getElementById("jobs-clear");
+  const jobsClose = document.getElementById("jobs-close");
+  const jobsState = {
+    jobs: new Map(),
+    open: false,
+    logs: new Map(), // job id -> <pre> element while its log is shown
+    watched: new Set(), // jobs started from this page (errors also shown in Files)
+    seen: new Set(), // finished jobs already looked at in the drawer
+    cards: new Map(), // job id -> { el, key, fill, meta }
+    pollTimer: null,
+  };
+  const ACTIVE = new Set(["queued", "running"]);
+  const STATUS_LABEL = {
+    queued: "Queued",
+    running: "Running",
+    done: "Done",
+    error: "Failed",
+    cancelled: "Cancelled",
+    interrupted: "Interrupted",
+  };
+
+  function formatSpeed(bps) {
+    return bps > 0 ? `${formatBytes(bps)}/s` : "";
+  }
+
+  function formatEta(sec) {
+    if (!Number.isFinite(sec) || sec <= 0) return "";
+    if (sec < 60) return `${Math.round(sec)}s left`;
+    if (sec < 3600) return `${Math.floor(sec / 60)}m ${Math.round(sec % 60)}s left`;
+    return `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m left`;
+  }
+
+  function formatAgo(ts) {
+    if (!ts) return "";
+    const sec = Math.max(0, Date.now() / 1000 - ts);
+    if (sec < 60) return "just now";
+    if (sec < 3600) return `${Math.floor(sec / 60)} min ago`;
+    if (sec < 86400) return `${Math.floor(sec / 3600)} h ago`;
+    return new Date(ts * 1000).toLocaleDateString();
+  }
+
+  function sortedJobs() {
+    return Array.from(jobsState.jobs.values()).sort((a, b) => {
+      const aa = ACTIVE.has(a.status) ? 0 : 1;
+      const bb = ACTIVE.has(b.status) ? 0 : 1;
+      return aa - bb || (b.created_at || 0) - (a.created_at || 0);
+    });
+  }
+
+  function onJobFinished(job, prev) {
+    if (!prev || !ACTIVE.has(prev.status) || ACTIVE.has(job.status)) return;
+    if (job.status === "done" && fsState.loaded && job.root === fsState.root) {
+      void loadDir(fsState.root, fsState.path);
+    }
+    if (job.status === "error" && jobsState.watched.has(job.id)) {
+      showFsError(`${job.title}: ${job.error || "failed"}`);
+    }
+    jobsState.watched.delete(job.id);
+  }
+
+  function upsertJob(job) {
+    const prev = jobsState.jobs.get(job.id);
+    jobsState.jobs.set(job.id, job);
+    onJobFinished(job, prev);
+    renderJobs();
+    const pre = jobsState.logs.get(job.id);
+    if (pre && prev && prev.status !== job.status) void loadJobLog(job.id, pre);
+  }
+
+  async function loadJobs() {
+    try {
+      const data = await apiJson("/api/jobs");
+      const seen = new Set();
+      for (const job of data.jobs || []) {
+        seen.add(job.id);
+        const prev = jobsState.jobs.get(job.id);
+        jobsState.jobs.set(job.id, job);
+        onJobFinished(job, prev);
+      }
+      for (const id of Array.from(jobsState.jobs.keys())) {
+        if (!seen.has(id)) jobsState.jobs.delete(id);
+      }
+      renderJobs();
+    } catch {
+      // Offline: the WS reconnect calls this again
+    }
+  }
+
+  function updateJobsPoll(activeCount) {
+    // Pushes come over the WebSocket; poll only while it is down and a job runs.
+    const wsDown = !ws || ws.readyState !== WebSocket.OPEN;
+    const want = activeCount > 0 && wsDown && document.visibilityState === "visible";
+    if (want && !jobsState.pollTimer) {
+      jobsState.pollTimer = window.setInterval(() => void loadJobs(), 2000);
+    } else if (!want && jobsState.pollTimer) {
+      window.clearInterval(jobsState.pollTimer);
+      jobsState.pollTimer = null;
+    }
+  }
+
+  function renderJobsPill(jobs) {
+    const active = jobs.filter((j) => ACTIVE.has(j.status));
+    updateJobsPoll(active.length);
+    if (!jobs.length) {
+      jobsPill.hidden = true;
+      return;
+    }
+    jobsPill.hidden = false;
+    const failed = jobs.some((j) => j.status === "error" && !jobsState.seen.has(j.id));
+    if (active.length === 1) {
+      jobsPill.textContent = `Jobs ${active[0].percent || 0}%`;
+    } else if (active.length > 1) {
+      jobsPill.textContent = `Jobs ${active.length}`;
+    } else {
+      jobsPill.textContent = "Jobs";
+    }
+    jobsPill.className = `pill pill-jobs${active.length ? " pill-jobs-active" : ""}${failed ? " pill-jobs-failed" : ""}`;
+    jobsPill.setAttribute("aria-label", `${active.length} active job(s)`);
+  }
+
+  function jobButton(label, cls, onClick) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = cls;
+    btn.textContent = label;
+    btn.addEventListener("click", onClick);
+    return btn;
+  }
+
+  async function loadJobLog(id, pre) {
+    try {
+      const data = await apiJson(`/api/jobs/${encodeURIComponent(id)}/log?tail=200`);
+      pre.textContent = (data.lines || []).join("\n") || "(no output)";
+      pre.scrollTop = pre.scrollHeight;
+    } catch (err) {
+      pre.textContent = err.message;
+    }
+  }
+
+  function jobMetaText(job) {
+    const bits = [];
+    if (ACTIVE.has(job.status)) {
+      bits.push(`${job.percent || 0}%`);
+      if (job.detail) bits.push(job.detail);
+      if (job.bytes_total) bits.push(`${formatBytes(job.bytes_done || 0)} / ${formatBytes(job.bytes_total)}`);
+      const sp = formatSpeed(job.speed_bps);
+      if (sp) bits.push(sp);
+      const eta = formatEta(job.eta_s);
+      if (eta) bits.push(eta);
+    } else {
+      if (job.status === "done" && job.detail) bits.push(job.detail);
+      bits.push(formatAgo(job.finished_at || job.updated_at));
+    }
+    return bits.filter(Boolean).join(" · ");
+  }
+
+  function cardKey(job) {
+    return `${job.status}|${jobsState.logs.has(job.id) ? 1 : 0}`;
+  }
+
+  function renderJobCard(job) {
+    const card = document.createElement("div");
+    card.className = `job-card job-${job.status}`;
+    const active = ACTIVE.has(job.status);
+
+    const head = document.createElement("div");
+    head.className = "job-head";
+    const title = document.createElement("span");
+    title.className = "job-title";
+    title.textContent = job.title;
+    const chip = document.createElement("span");
+    chip.className = `job-chip job-chip-${job.status}`;
+    chip.textContent = STATUS_LABEL[job.status] || job.status;
+    head.append(title, chip);
+    card.appendChild(head);
+
+    let fill = null;
+    if (active) {
+      const track = document.createElement("div");
+      track.className = "progress-track";
+      fill = document.createElement("div");
+      fill.className = "progress-fill";
+      fill.style.width = `${job.percent || 0}%`;
+      track.appendChild(fill);
+      card.appendChild(track);
+    }
+
+    const meta = document.createElement("div");
+    meta.className = "job-meta";
+    meta.textContent = jobMetaText(job);
+    card.appendChild(meta);
+
+    if (job.error && !active && job.status !== "cancelled") {
+      const err = document.createElement("div");
+      err.className = "job-error";
+      err.textContent = job.error;
+      card.appendChild(err);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "job-actions";
+    if (active) {
+      actions.appendChild(
+        jobButton("Cancel", "btn-danger", async (ev) => {
+          ev.currentTarget.disabled = true;
+          try {
+            const data = await apiJson(`/api/jobs/${encodeURIComponent(job.id)}/cancel`, { method: "POST" });
+            if (data.job) upsertJob(data.job);
+          } catch (err) {
+            showJobsToast(err.message);
+          }
+        })
+      );
+    }
+    if (job.root) {
+      actions.appendChild(
+        jobButton("Open folder", "btn-secondary", () => {
+          closeJobs();
+          fsState.loaded = true;
+          selectTab("files");
+          void loadDir(job.root, job.status === "done" ? job.target : parentPath(job.path));
+        })
+      );
+    }
+    const logBtn = jobButton(jobsState.logs.has(job.id) ? "Hide log" : "Log", "btn-secondary", () => {
+      if (jobsState.logs.has(job.id)) jobsState.logs.delete(job.id);
+      else jobsState.logs.set(job.id, document.createElement("pre"));
+      renderJobs();
+      const pre = jobsState.logs.get(job.id);
+      if (pre) void loadJobLog(job.id, pre);
+    });
+    actions.appendChild(logBtn);
+    if (!active) {
+      actions.appendChild(
+        jobButton("Remove", "btn-ghost", async () => {
+          try {
+            await apiJson(`/api/jobs/${encodeURIComponent(job.id)}`, { method: "DELETE" });
+            jobsState.jobs.delete(job.id);
+            jobsState.logs.delete(job.id);
+            renderJobs();
+          } catch (err) {
+            showJobsToast(err.message);
+          }
+        })
+      );
+    }
+    card.appendChild(actions);
+
+    const pre = jobsState.logs.get(job.id);
+    if (pre) {
+      pre.className = "job-log";
+      if (!pre.textContent) pre.textContent = "Loading…";
+      card.appendChild(pre);
+    }
+    return { el: card, key: cardKey(job), fill, meta };
+  }
+
+  function parentPath(rel) {
+    if (!rel) return "";
+    const idx = rel.lastIndexOf("/");
+    return idx === -1 ? "" : rel.slice(0, idx);
+  }
+
+  function showJobsToast(msg) {
+    const note = document.createElement("div");
+    note.className = "job-error";
+    note.textContent = msg;
+    jobsList.before(note);
+    window.setTimeout(() => note.remove(), 4000);
+  }
+
+  function renderJobs() {
+    const jobs = sortedJobs();
+    renderJobsPill(jobs);
+    if (!jobsState.open) return;
+    for (const job of jobs) if (!ACTIVE.has(job.status)) jobsState.seen.add(job.id);
+    jobsClear.hidden = !jobs.some((j) => !ACTIVE.has(j.status));
+    if (!jobs.length) {
+      jobsState.cards.clear();
+      const empty = document.createElement("div");
+      empty.className = "fs-empty";
+      empty.textContent = "No jobs yet. Extracting an archive shows up here.";
+      jobsList.replaceChildren(empty);
+      return;
+    }
+    // Update cards in place so a tap on Cancel isn't lost to a redraw.
+    const order = [];
+    for (const job of jobs) {
+      let card = jobsState.cards.get(job.id);
+      if (card && card.key === cardKey(job)) {
+        if (card.fill) card.fill.style.width = `${job.percent || 0}%`;
+        card.meta.textContent = jobMetaText(job);
+      } else {
+        card = renderJobCard(job);
+        const old = jobsState.cards.get(job.id);
+        if (old && old.el.parentNode === jobsList) old.el.replaceWith(card.el);
+        jobsState.cards.set(job.id, card);
+      }
+      order.push(card.el);
+    }
+    for (const id of Array.from(jobsState.cards.keys())) {
+      if (!jobsState.jobs.has(id)) jobsState.cards.delete(id);
+    }
+    const current = Array.from(jobsList.children);
+    if (current.length !== order.length || current.some((el, i) => el !== order[i])) {
+      jobsList.replaceChildren(...order);
+    }
+  }
+
+  function openJobs() {
+    jobsState.open = true;
+    jobsBackdrop.hidden = false;
+    renderJobs();
+    renderJobsPill(sortedJobs());
+  }
+
+  function closeJobs() {
+    jobsState.open = false;
+    jobsBackdrop.hidden = true;
+    jobsState.logs.clear();
+    jobsState.cards.clear();
+    jobsList.replaceChildren();
+  }
+
+  jobsPill.addEventListener("click", openJobs);
+  jobsClose.addEventListener("click", closeJobs);
+  jobsBackdrop.addEventListener("click", (ev) => {
+    if (ev.target === jobsBackdrop) closeJobs();
+  });
+  jobsClear.addEventListener("click", async () => {
+    const finished = sortedJobs().filter((j) => !ACTIVE.has(j.status));
+    for (const job of finished) {
+      try {
+        await apiJson(`/api/jobs/${encodeURIComponent(job.id)}`, { method: "DELETE" });
+        jobsState.jobs.delete(job.id);
+        jobsState.logs.delete(job.id);
+      } catch {
+        // Keep it listed if the console refused
+      }
+    }
+    renderJobs();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") void loadJobs();
+    else updateJobsPoll(0);
+  });
 
   async function loadDir(rootId, relPath) {
     showFsError("");
@@ -1164,14 +1470,15 @@
       monState.subscribed = false;
       updateMonitorSubscription();
       void loadStatus();
+      void loadJobs();
     });
     ws.addEventListener("message", (ev) => {
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === "hello" && msg.hostname) {
           hostLabel.textContent = msg.hostname;
-        } else if (msg.type === "extract_job" && msg.job) {
-          updateExtractJobUI(msg.job);
+        } else if (msg.type === "job_update" && msg.job) {
+          upsertJob(msg.job);
         } else if (msg.type === "input_error") {
           if (msg.error !== lastInputError) showInError(msg.error);
         } else if (msg.type === "telemetry") {
@@ -1194,6 +1501,7 @@
         return;
       }
       setPill("wait", "Reconnecting");
+      renderJobsPill(sortedJobs());
       const delay = reconnectMs;
       reconnectMs = Math.min(reconnectMs * 2, 10000);
       window.setTimeout(connectWs, delay);

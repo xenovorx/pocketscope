@@ -694,3 +694,70 @@ body {
 
 .mouse-buttons button { touch-action: manipulation; }
 .mouse-buttons button[aria-pressed="true"] { background: rgba(47, 129, 247, 0.25); border-color: var(--accent); color: #58a6ff; }
+
+/* Jobs pill + drawer */
+.pill-jobs {
+  background: var(--surface-2);
+  color: var(--muted);
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+.pill-jobs-active { color: #79c0ff; border-color: rgba(47, 129, 247, 0.5); background: rgba(47, 129, 247, 0.14); }
+.pill-jobs-failed { color: #ff7b72; border-color: rgba(248, 81, 73, 0.45); background: rgba(248, 81, 73, 0.12); }
+
+.jobs-sheet {
+  max-height: 82vh;
+  overflow: hidden;
+}
+.jobs-head-actions { display: flex; gap: 6px; }
+.jobs-note { margin: 0; color: var(--muted); font-size: 12px; }
+.jobs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-height: 0;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.job-card {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--bg);
+}
+.job-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.job-title { font-weight: 600; font-size: 14px; word-break: break-word; }
+.job-chip {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.job-chip-running, .job-chip-queued { color: #79c0ff; border-color: rgba(47, 129, 247, 0.5); }
+.job-chip-done { color: #7ee787; border-color: rgba(63, 185, 80, 0.45); }
+.job-chip-error, .job-chip-interrupted { color: #ff7b72; border-color: rgba(248, 81, 73, 0.45); }
+.job-meta { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; word-break: break-word; }
+.job-error { color: #ff7b72; font-size: 12px; word-break: break-word; }
+.job-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.job-actions button { min-height: 34px; padding: 6px 12px; font-size: 12px; }
+.job-log {
+  margin: 0;
+  max-height: 180px;
+  overflow: auto;
+  font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+  background: #010409;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  color: #c9d1d9;
+}

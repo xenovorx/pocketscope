@@ -1,4 +1,4 @@
-"""Safe archive pre-inspection, staging extraction, and job tracking."""
+"""Safe archive pre-inspection, staging extraction, and extract jobs."""
 
 from __future__ import annotations
 
@@ -6,16 +6,18 @@ import asyncio
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import tarfile
 import tempfile
-import uuid
 import zipfile
+from collections import deque
 from pathlib import Path, PurePosixPath
-from typing import Any, Awaitable, Callable
+from typing import Any
 
 from .files import FileError, FileManager
+from .jobs import JobContext, JobManager, kill_process_group
 
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _TAR_SUFFIXES = (
@@ -148,7 +150,7 @@ def _inspect_7z_cli(exe: str, archive_path: Path) -> tuple[int, int]:
         [exe, "l", "-slt", "-ba", "--", str(archive_path)],
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=300,
         check=False,
     )
     if proc.returncode != 0:
@@ -199,7 +201,7 @@ def _inspect_bsdtar(exe: str, archive_path: Path) -> tuple[int, int]:
         [exe, "-tvf", str(archive_path)],
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=300,
         check=False,
     )
     if proc.returncode != 0:
@@ -229,7 +231,7 @@ def _inspect_tar_zst_cli(exe: str, archive_path: Path) -> tuple[int, int]:
         [exe, "--zstd", "-tvf", str(archive_path)],
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=300,
         check=False,
     )
     if proc.returncode != 0:
@@ -257,7 +259,7 @@ def _inspect_unrar(exe: str, archive_path: Path) -> tuple[int, int]:
         [exe, "lb", str(archive_path)],
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=300,
         check=False,
     )
     if proc.returncode != 0:
@@ -272,12 +274,28 @@ def _inspect_unrar(exe: str, archive_path: Path) -> tuple[int, int]:
     return count, 0
 
 
+
+
+_PERCENT_RE = re.compile(r"^\s*(\d{1,3})%")
+_SPLIT_RE = re.compile(rb"[\r\n\x08]+")
+_MAX_LINE_BUF = 64 * 1024
+
+
+def parse_progress_percent(line: str) -> int | None:
+    """Percent from a ``7z -bsp1`` / ``unrar`` progress line (`` 45% 3 - name``)."""
+    m = _PERCENT_RE.match(line)
+    if not m:
+        return None
+    val = int(m.group(1))
+    return val if 0 <= val <= 100 else None
+
+
 def _extract_zip(
     archive_path: Path,
     staging: Path,
     file_manager: FileManager,
     dest_parent: Path,
-    progress_cb: Callable[[int, int], None],
+    ctx: JobContext,
 ) -> None:
     try:
         zf = zipfile.ZipFile(archive_path, "r")
@@ -285,10 +303,9 @@ def _extract_zip(
         raise FileError(400, f"Invalid zip archive: {exc}") from exc
 
     with zf:
-        infos = zf.infolist()
         total_size = 0
         validated: list[tuple[zipfile.ZipInfo, PurePosixPath]] = []
-        for info in infos:
+        for info in zf.infolist():
             mode_type = (info.external_attr >> 16) & 0o170000
             if mode_type == 0o120000:
                 raise FileError(400, f"Archive contains symlink: {info.filename}")
@@ -300,8 +317,20 @@ def _extract_zip(
 
         file_manager.check_free_space(dest_parent, total_size)
         total_files = len(validated)
-        progress_cb(0, total_files)
+        done_bytes = 0
 
+        def report(idx: int, force: bool = False) -> None:
+            pct = (done_bytes * 100 // total_size) if total_size else (idx * 100 // max(1, total_files))
+            ctx.progress(
+                force=force,
+                percent=pct,
+                bytes_done=done_bytes,
+                bytes_total=total_size,
+                detail=f"{idx}/{total_files} files",
+                meta={"files_done": idx, "files_total": total_files},
+            )
+
+        report(0, force=True)
         for idx, (info, rel) in enumerate(validated, start=1):
             target = staging.joinpath(*rel.parts)
             if info.is_dir():
@@ -310,11 +339,13 @@ def _extract_zip(
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(info, "r") as src, open(target, "wb") as dst:
                     while True:
-                        buf = src.read(65536)
+                        buf = src.read(1024 * 1024)
                         if not buf:
                             break
                         dst.write(buf)
-            progress_cb(idx, total_files)
+                        done_bytes += len(buf)
+                        report(idx - 1)
+            report(idx, force=idx == total_files)
 
 
 def _extract_tar(
@@ -322,18 +353,18 @@ def _extract_tar(
     staging: Path,
     file_manager: FileManager,
     dest_parent: Path,
-    progress_cb: Callable[[int, int], None],
+    ctx: JobContext,
 ) -> None:
     try:
         tf = tarfile.open(archive_path, "r:*")
-    except tarfile.TarError as exc:
+    except (tarfile.TarError, OSError) as exc:
         raise FileError(400, f"Invalid tar archive: {exc}") from exc
 
     with tf:
-        members = tf.getmembers()
         total_size = 0
         validated: list[tarfile.TarInfo] = []
-        for member in members:
+        for member in tf.getmembers():
+            ctx.check_cancel()
             if member.isdev() or member.ischr() or member.isblk() or member.isfifo():
                 raise FileError(400, f"Archive contains unsupported special file: {member.name}")
             if member.issym() or member.islnk():
@@ -346,121 +377,238 @@ def _extract_tar(
 
         file_manager.check_free_space(dest_parent, total_size)
         total_files = len(validated)
-        progress_cb(0, total_files)
+        done_bytes = 0
+        ctx.progress(force=True, percent=0, bytes_done=0, bytes_total=total_size,
+                     detail=f"0/{total_files} files", meta={"files_done": 0, "files_total": total_files})
 
         for idx, member in enumerate(validated, start=1):
             try:
                 tf.extract(member, path=staging, filter="data")
             except tarfile.FilterError as exc:
                 raise FileError(400, f"Unsafe tar member blocked: {exc}") from exc
-            progress_cb(idx, total_files)
+            done_bytes += max(0, member.size)
+            pct = (done_bytes * 100 // total_size) if total_size else (idx * 100 // max(1, total_files))
+            ctx.progress(
+                force=idx == total_files,
+                percent=pct,
+                bytes_done=done_bytes,
+                bytes_total=total_size,
+                detail=f"{idx}/{total_files} files",
+                meta={"files_done": idx, "files_total": total_files},
+            )
 
 
-def _extract_external(
-    kind: str,
-    archive_path: Path,
-    staging: Path,
-    file_manager: FileManager,
-    dest_parent: Path,
-    progress_cb: Callable[[int, int], None],
-) -> None:
+def _external_command(kind: str, archive_path: Path, staging: Path) -> tuple[str, list[str], int, int]:
+    """Pick the tool, pre-inspect the archive, and build the extract command.
+
+    Returns ``(tool, cmd, total_files, total_size)``. Runs in a worker thread.
+    """
     tool, exe = _find_extractor(kind)
     if tool == "7z":
         total_files, total_size = _inspect_7z_cli(exe, archive_path)
-        cmd = [exe, "x", "-y", "-bb0", f"-o{staging}", "--", str(archive_path)]
+        cmd = [exe, "x", "-y", "-bsp1", "-bb1", f"-o{staging}", "--", str(archive_path)]
     elif tool == "bsdtar":
         total_files, total_size = _inspect_bsdtar(exe, archive_path)
-        cmd = [exe, "-xf", str(archive_path), "-C", str(staging)]
+        cmd = [exe, "-xvf", str(archive_path), "-C", str(staging)]
     elif tool == "unrar":
         total_files, total_size = _inspect_unrar(exe, archive_path)
         cmd = [exe, "x", "-o+", "-y", str(archive_path), f"{staging}/"]
     else:
         total_files, total_size = _inspect_tar_zst_cli(exe, archive_path)
-        cmd = [exe, "--zstd", "-xf", str(archive_path), "-C", str(staging)]
+        cmd = [exe, "--zstd", "-xvf", str(archive_path), "-C", str(staging)]
+    return tool, cmd, total_files, total_size
 
+
+async def run_extractor(
+    cmd: list[str],
+    ctx: JobContext,
+    *,
+    tool: str,
+    total_files: int,
+    total_size: int,
+) -> None:
+    """Run an external extractor detached (own session), streaming progress.
+
+    ``7z -bsp1`` and ``unrar`` print ``NN%`` progress; ``bsdtar``/``tar -v``
+    print one line per member, counted against ``total_files``. No overall
+    timeout: a cancel kills the whole process group.
+    """
+    ctx.check_cancel()
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+        start_new_session=True,
+    )
+    ctx.attach_process(proc.pid, os.path.basename(cmd[0]))
+    counts_members = tool in {"bsdtar", "tar_zst"}
+    files_done = 0
+    percent = 0
+    tail: deque[str] = deque(maxlen=8)
+
+    def handle(raw: bytes) -> None:
+        nonlocal files_done, percent
+        line = raw.decode("utf-8", "replace").strip()
+        if not line:
+            return
+        pct = parse_progress_percent(line)
+        if pct is not None and not counts_members:
+            if pct != percent:
+                percent = pct
+                ctx.update(
+                    percent=pct,
+                    bytes_done=total_size * pct // 100 if total_size else 0,
+                    bytes_total=total_size,
+                )
+            return
+        ctx.log(line)
+        tail.append(line)
+        if counts_members:
+            files_done += 1
+            pct = min(99, files_done * 100 // max(1, total_files))
+            if pct != percent or files_done == total_files:
+                percent = pct
+                ctx.update(
+                    percent=pct,
+                    detail=f"{min(files_done, total_files)}/{total_files} files",
+                    meta={"files_done": min(files_done, total_files), "files_total": total_files},
+                )
+
+    try:
+        assert proc.stdout is not None
+        buf = b""
+        while True:
+            chunk = await proc.stdout.read(8192)
+            if not chunk:
+                break
+            buf += chunk
+            parts = _SPLIT_RE.split(buf)
+            buf = parts.pop()
+            if len(buf) > _MAX_LINE_BUF:
+                buf = buf[-_MAX_LINE_BUF:]
+            for part in parts:
+                handle(part)
+        handle(buf)
+        rc = await proc.wait()
+    finally:
+        if proc.returncode is None:
+            kill_process_group(proc.pid, signal.SIGKILL)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                pass
+        ctx.detach_process()
+
+    ctx.check_cancel()
+    if rc != 0:
+        msg = " | ".join(tail) if tail else f"exit code {rc}"
+        raise FileError(500, f"Extraction failed: {msg[-400:]}")
+    ctx.update(meta={"files_done": total_files, "files_total": total_files})
+
+
+async def _extract_external(
+    kind: str,
+    archive_path: Path,
+    staging: Path,
+    file_manager: FileManager,
+    dest_parent: Path,
+    ctx: JobContext,
+) -> None:
+    tool, cmd, total_files, total_size = await asyncio.to_thread(
+        _external_command, kind, archive_path, staging
+    )
     file_manager.check_free_space(dest_parent, total_size)
-    progress_cb(0, max(1, total_files))
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=False)
-    if proc.returncode != 0:
-        raise FileError(500, f"Extraction failed: {proc.stderr.strip() or proc.stdout.strip()}")
-    progress_cb(max(1, total_files), max(1, total_files))
+    ctx.log(f"Extracting with {tool}: {total_files} entries, {total_size} bytes")
+    ctx.update(
+        percent=0,
+        bytes_done=0,
+        bytes_total=total_size,
+        detail=f"0/{total_files} files" if tool in {"bsdtar", "tar_zst"} else f"{total_files} files",
+        meta={"files_done": 0, "files_total": total_files, "tool": tool},
+    )
+    await run_extractor(cmd, ctx, tool=tool, total_files=total_files, total_size=total_size)
 
 
-def extract_archive_sync(
+def _place(staging: Path, dest_parent: Path, mode: str, archive_name: str) -> Path:
+    verify_staging_tree(staging)
+    if mode == "folder":
+        target_dir = _unique_folder(dest_parent, archive_stem(archive_name))
+        os.replace(staging, target_dir)
+        return target_dir
+    for child in list(staging.iterdir()):
+        _merge_move(child, dest_parent / child.name)
+    return dest_parent
+
+
+async def extract_archive(
     file_manager: FileManager,
     archive_path: Path,
     dest_parent: Path,
     mode: str,
-    progress_cb: Callable[[int, int], None],
-) -> str:
-    """Safely pre-inspect, extract to a staging dir, verify tree, and place into dest_parent."""
+    ctx: JobContext,
+) -> Path:
+    """Pre-inspect, extract into a hidden sibling staging dir, verify the tree,
+    then move it into place. Returns the folder the files ended up in."""
     kind = archive_kind(archive_path.name)
     if kind is None:
         raise FileError(400, f"Unsupported archive format: {archive_path.name}")
-
     if mode not in {"here", "folder"}:
         raise FileError(400, "Invalid extraction mode (expected 'here' or 'folder')")
 
     staging = Path(tempfile.mkdtemp(prefix=".pocketscope-extract-", dir=str(dest_parent)))
+    ctx.update(_cleanup=str(staging))
     try:
         if kind == "zip":
-            _extract_zip(archive_path, staging, file_manager, dest_parent, progress_cb)
+            await asyncio.to_thread(_extract_zip, archive_path, staging, file_manager, dest_parent, ctx)
         elif kind == "tar":
-            _extract_tar(archive_path, staging, file_manager, dest_parent, progress_cb)
+            await asyncio.to_thread(_extract_tar, archive_path, staging, file_manager, dest_parent, ctx)
         elif kind == "tar_zst":
             try:
-                _extract_tar(archive_path, staging, file_manager, dest_parent, progress_cb)
-            except FileError:
-                _extract_external("tar_zst", archive_path, staging, file_manager, dest_parent, progress_cb)
+                await asyncio.to_thread(_extract_tar, archive_path, staging, file_manager, dest_parent, ctx)
+            except FileError as exc:
+                if exc.status != 400 or "Invalid tar archive" not in exc.message:
+                    raise
+                # Python without zstd support in tarfile: fall back to bsdtar/tar.
+                await asyncio.to_thread(shutil.rmtree, staging, True)
+                staging.mkdir()
+                await _extract_external("tar_zst", archive_path, staging, file_manager, dest_parent, ctx)
         else:
-            _extract_external(kind, archive_path, staging, file_manager, dest_parent, progress_cb)
+            await _extract_external(kind, archive_path, staging, file_manager, dest_parent, ctx)
 
-        verify_staging_tree(staging)
-
-        if mode == "folder":
-            target_dir = _unique_folder(dest_parent, archive_stem(archive_path.name))
-            os.replace(staging, target_dir)
-            return target_dir.name
-
-        for child in list(staging.iterdir()):
-            _merge_move(child, dest_parent / child.name)
-        return dest_parent.name
+        ctx.check_cancel()
+        ctx.update(detail="Finishing…")
+        return await asyncio.to_thread(_place, staging, dest_parent, mode, archive_path.name)
     finally:
         if staging.exists():
-            shutil.rmtree(staging, ignore_errors=True)
+            await asyncio.to_thread(shutil.rmtree, staging, True)
 
 
 class ArchiveJobManager:
-    """Tracks asynchronous archive extraction jobs and emits progress updates."""
+    """Starts archive extractions as ``extract`` jobs on the shared JobManager."""
 
-    def __init__(self, file_manager: FileManager) -> None:
+    def __init__(self, file_manager: FileManager, jobs: JobManager) -> None:
         self.file_manager = file_manager
-        self._jobs: dict[str, dict[str, Any]] = {}
-        self._tasks: dict[str, asyncio.Task[None]] = {}
-
-    def _prune_old(self) -> None:
-        finished = [
-            jid
-            for jid, j in self._jobs.items()
-            if j["status"] in {"done", "error", "cancelled"}
-        ]
-        while len(finished) > 50:
-            oldest = finished.pop(0)
-            self._jobs.pop(oldest, None)
+        self.jobs = jobs
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
-        job = self._jobs.get(job_id)
-        return dict(job) if job else None
+        """Job in the Phase 2 shape (``name``, ``files_done``…) for ``/api/fs/jobs``."""
+        job = self.jobs.get(job_id)
+        if job is None:
+            return None
+        meta = job.get("meta") or {}
+        compat = dict(job)
+        compat.update(
+            name=meta.get("archive") or job.get("title", ""),
+            mode=meta.get("mode", ""),
+            files_done=meta.get("files_done", 0),
+            files_total=meta.get("files_total", 0),
+        )
+        return compat
 
-    async def start_extract(
-        self,
-        root_id: str,
-        rel_path: str,
-        mode: str = "folder",
-        on_update: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
-    ) -> dict[str, Any]:
-        """Validate archive + tool availability, then start extraction task."""
-        _, archive_path = self.file_manager.resolve_safe_path(root_id, rel_path)
+    async def start_extract(self, root_id: str, rel_path: str, mode: str = "folder") -> dict[str, Any]:
+        """Validate archive + tool availability, then start the extraction job."""
+        root_real, archive_path = self.file_manager.resolve_safe_path(root_id, rel_path)
         if not archive_path.is_file():
             raise FileError(404, "Archive file not found")
         kind = archive_kind(archive_path.name)
@@ -471,79 +619,25 @@ class ArchiveJobManager:
         if kind in {"7z", "rar"}:
             _find_extractor(kind)
 
-        self._prune_old()
-        job_id = uuid.uuid4().hex[:12]
-        job: dict[str, Any] = {
-            "id": job_id,
-            "name": archive_path.name,
-            "root": root_id,
-            "mode": mode,
-            "status": "running",
-            "files_done": 0,
-            "files_total": 0,
-            "percent": 0,
-            "target": "",
-            "error": "",
-        }
-        self._jobs[job_id] = job
-        loop = asyncio.get_running_loop()
+        dest_parent = archive_path.parent
 
-        last_emit = 0.0
-        last_pct = -1
+        def rel_of(p: Path) -> str:
+            rel = os.path.relpath(p, root_real)
+            return "" if rel == "." else rel
 
-        def notify_threadsafe() -> None:
-            if on_update is not None:
-                snap = dict(job)
-                loop.call_soon_threadsafe(lambda s=snap: asyncio.create_task(on_update(s)))
+        async def runner(ctx: JobContext) -> dict[str, Any]:
+            ctx.log(f"Extract {archive_path.name} ({mode})")
+            placed = await extract_archive(self.file_manager, archive_path, dest_parent, mode, ctx)
+            target = rel_of(placed)
+            ctx.log(f"Done → {target or '/'}")
+            return {"target": target, "detail": f"→ {placed.name}"}
 
-        def progress_cb(done: int, total: int) -> None:
-            nonlocal last_emit, last_pct
-            pct = int((done * 100) / total) if total > 0 else 0
-            job["files_done"] = done
-            job["files_total"] = total
-            job["percent"] = pct
-            now = os.times().elapsed
-            if done == 0 or done >= total or pct - last_pct >= 2 or (now - last_emit) >= 0.15:
-                last_emit = now
-                last_pct = pct
-                notify_threadsafe()
-
-        async def runner() -> None:
-            try:
-                target_name = await asyncio.to_thread(
-                    extract_archive_sync,
-                    self.file_manager,
-                    archive_path,
-                    archive_path.parent,
-                    mode,
-                    progress_cb,
-                )
-                job["status"] = "done"
-                job["percent"] = 100
-                job["target"] = target_name
-            except FileError as exc:
-                job["status"] = "error"
-                job["error"] = exc.message
-            except asyncio.CancelledError:
-                job["status"] = "cancelled"
-                job["error"] = "Cancelled"
-                raise
-            except Exception as exc:
-                job["status"] = "error"
-                job["error"] = str(exc)
-            finally:
-                self._tasks.pop(job_id, None)
-                if on_update is not None:
-                    await on_update(dict(job))
-
-        self._tasks[job_id] = asyncio.create_task(runner())
-        return dict(job)
-
-    async def cancel_all(self) -> None:
-        """Cancel any active extraction tasks on server shutdown."""
-        tasks = list(self._tasks.values())
-        self._tasks.clear()
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        return self.jobs.start(
+            "extract",
+            f"Extract {archive_path.name}",
+            runner,
+            root=root_id,
+            path=rel_of(archive_path),
+            target=rel_of(dest_parent),
+            meta={"mode": mode, "archive": archive_path.name, "files_done": 0, "files_total": 0},
+        )

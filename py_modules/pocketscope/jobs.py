@@ -1,0 +1,760 @@
+"""Persistent background jobs (extractions now, downloads later) and idle inhibition.
+
+``JobManager`` keeps every long-running job in ``<settings>/jobs.json`` with a
+capped per-job log in ``<settings>/job-logs/<id>.log``, so a phone that locks,
+reloads or switches tabs can always fetch the current state again. Nothing
+polls while no job runs: progress, WebSocket pushes and saves only happen when
+a job reports something.
+
+``IdleInhibitor`` holds a ``systemd-inhibit --what=idle`` lock only while at
+least one job is active.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import shutil
+import signal
+import tempfile
+import threading
+import time
+import uuid
+from collections import deque
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+ACTIVE_STATUSES = frozenset({"queued", "running"})
+FINISHED_STATUSES = frozenset({"done", "error", "cancelled", "interrupted"})
+
+KEEP_FINISHED = 30
+LOG_CAP_BYTES = 256 * 1024
+LOG_TRIM_TO_BYTES = 192 * 1024
+PUSH_INTERVAL = 0.25  # ~4 Hz WebSocket pushes per job while it reports progress
+SAVE_INTERVAL = 2.0  # progress-only changes are written to jobs.json at most this often
+KILL_GRACE = 3.0
+
+_PUBLIC_FIELDS = (
+    "id",
+    "kind",
+    "title",
+    "status",
+    "percent",
+    "detail",
+    "speed_bps",
+    "eta_s",
+    "bytes_done",
+    "bytes_total",
+    "root",
+    "path",
+    "target",
+    "created_at",
+    "updated_at",
+    "finished_at",
+    "error",
+    "meta",
+)
+
+Listener = Callable[[dict[str, Any]], Awaitable[None]]
+
+
+class JobCancelled(Exception):
+    """Raised inside a job runner when the job was cancelled."""
+
+
+def _pid_matches(pid: int, proc_name: str) -> bool:
+    """True if ``pid`` is alive and its command line still names ``proc_name``
+    (guards against PID reuse after a restart)."""
+    if pid <= 1:
+        return False
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    if not raw:
+        return False
+    argv0 = raw.split(b"\x00", 1)[0].decode("utf-8", "replace")
+    return not proc_name or os.path.basename(argv0) == proc_name
+
+
+def kill_process_group(pgid: int, sig: int = signal.SIGTERM) -> bool:
+    try:
+        os.killpg(pgid, sig)
+        return True
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+
+
+class JobContext:
+    """Handle a job runner uses to report progress, log and register processes.
+
+    ``update``/``log`` must be called on the event loop; the ``*_threadsafe``
+    variants (and ``progress``) are for worker threads.
+    """
+
+    def __init__(self, manager: "JobManager", job_id: str, loop: asyncio.AbstractEventLoop) -> None:
+        self.manager = manager
+        self.job_id = job_id
+        self.loop = loop
+        self.cancel_event = threading.Event()
+        self._last_progress = 0.0
+
+    @property
+    def cancelled(self) -> bool:
+        return self.cancel_event.is_set()
+
+    def check_cancel(self) -> None:
+        if self.cancel_event.is_set():
+            raise JobCancelled()
+
+    def update(self, **fields: Any) -> None:
+        self.manager.update(self.job_id, **fields)
+
+    def log(self, line: str) -> None:
+        self.manager.log(self.job_id, line)
+
+    def update_threadsafe(self, **fields: Any) -> None:
+        self.loop.call_soon_threadsafe(lambda: self.manager.update(self.job_id, **fields))
+
+    def log_threadsafe(self, line: str) -> None:
+        self.loop.call_soon_threadsafe(lambda: self.manager.log(self.job_id, line))
+
+    def progress(self, force: bool = False, **fields: Any) -> None:
+        """Thread-safe progress report, rate-limited to ~10/s at the source and
+        raising ``JobCancelled`` once the job is cancelled."""
+        self.check_cancel()
+        now = time.monotonic()
+        if not force and now - self._last_progress < 0.1:
+            return
+        self._last_progress = now
+        self.update_threadsafe(**fields)
+
+    def attach_process(self, pid: int, proc_name: str) -> None:
+        """Record the detached process (its own session, so pgid == pid)."""
+        self.manager._attach_process(self.job_id, pid, proc_name)
+
+    def detach_process(self) -> None:
+        self.manager._detach_process(self.job_id)
+
+
+class _Runtime:
+    __slots__ = ("ctx", "task", "pgid", "kill_handle")
+
+    def __init__(self, ctx: JobContext) -> None:
+        self.ctx = ctx
+        self.task: asyncio.Task[None] | None = None
+        self.pgid = 0
+        self.kill_handle: asyncio.TimerHandle | None = None
+
+
+class IdleInhibitor:
+    """Hold ``systemd-inhibit --what=idle`` while ``update(active > 0)``.
+
+    Runs ``systemd-inhibit … sleep infinity`` in its own session and kills it
+    when the last job ends. Fails softly (``error`` is set, logged once per
+    activation) when ``systemd-inhibit`` is missing or logind refuses.
+    """
+
+    def __init__(
+        self,
+        enabled: Callable[[], bool] | None = None,
+        logger: logging.Logger | None = None,
+        command: list[str] | None = None,
+    ) -> None:
+        self._enabled = enabled or (lambda: True)
+        self.logger = logger or logging.getLogger("pocketscope")
+        self._command = command
+        self._proc: asyncio.subprocess.Process | None = None
+        self._want = False
+        self._lock = asyncio.Lock()
+        self._task: asyncio.Task[None] | None = None
+        self.error = ""
+
+    @property
+    def active(self) -> bool:
+        return self._proc is not None and self._proc.returncode is None
+
+    def _build_command(self) -> list[str] | None:
+        if self._command is not None:
+            return list(self._command)
+        exe = shutil.which("systemd-inhibit")
+        if not exe:
+            return None
+        sleep_exe = shutil.which("sleep") or "sleep"
+        return [
+            exe,
+            "--what=idle",
+            "--who=PocketScope",
+            "--why=Active background job",
+            "--mode=block",
+            sleep_exe,
+            "infinity",
+        ]
+
+    def update(self, active_jobs: int) -> None:
+        want = active_jobs > 0 and bool(self._enabled())
+        self._want = want
+        if want == self.active:
+            return
+        if self._task is None or self._task.done():
+            self._task = asyncio.get_running_loop().create_task(self._sync())
+
+    async def wait_idle(self) -> None:
+        """Wait until pending start/stop work has finished (tests, shutdown)."""
+        while self._task is not None and not self._task.done():
+            await asyncio.shield(self._task)
+
+    async def _sync(self) -> None:
+        async with self._lock:
+            while True:
+                if self._want and not self.active:
+                    if not await self._start():
+                        return
+                elif not self._want and self._proc is not None:
+                    await self._stop()
+                else:
+                    return
+
+    async def _start(self) -> bool:
+        cmd = self._build_command()
+        if not cmd:
+            self.error = "systemd-inhibit not found"
+            self.logger.info("Idle inhibit unavailable: %s", self.error)
+            self._want = False
+            return False
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            self.error = f"systemd-inhibit failed to start: {exc}"
+            self.logger.warning(self.error)
+            self._want = False
+            return False
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=0.5)
+        except asyncio.TimeoutError:
+            self._proc = proc
+            self.error = ""
+            self.logger.info("Idle inhibit held (systemd-inhibit pid %s)", proc.pid)
+            return True
+        err = b""
+        if proc.stderr is not None:
+            try:
+                err = await asyncio.wait_for(proc.stderr.read(2048), timeout=0.5)
+            except asyncio.TimeoutError:
+                pass
+        self.error = (err.decode("utf-8", "replace").strip() or f"exit code {proc.returncode}")[:300]
+        self.logger.warning("Idle inhibit refused: %s", self.error)
+        self._want = False
+        return False
+
+    async def _stop(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None or proc.returncode is not None:
+            return
+        kill_process_group(proc.pid, signal.SIGTERM)
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=1.0)
+        except asyncio.TimeoutError:
+            kill_process_group(proc.pid, signal.SIGKILL)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
+            except asyncio.TimeoutError:
+                pass
+        self.logger.info("Idle inhibit released")
+
+    async def close(self) -> None:
+        self._want = False
+        if self._task is not None and not self._task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(self._task), timeout=1.5)
+            except (asyncio.TimeoutError, Exception):
+                pass
+        async with self._lock:
+            await self._stop()
+
+
+class JobManager:
+    """Persistent registry and runner for detached background jobs."""
+
+    def __init__(
+        self,
+        state_dir: str | os.PathLike[str],
+        logger: logging.Logger | None = None,
+        inhibitor: IdleInhibitor | None = None,
+        resumers: dict[str, Callable[[dict[str, Any]], bool]] | None = None,
+    ) -> None:
+        self.dir = Path(state_dir)
+        self.path = self.dir / "jobs.json"
+        self.log_dir = self.dir / "job-logs"
+        self.logger = logger or logging.getLogger("pocketscope")
+        self.inhibitor = inhibitor
+        self._resumers = dict(resumers or {})
+        self._jobs: dict[str, dict[str, Any]] = {}
+        self._runtime: dict[str, _Runtime] = {}
+        self._listeners: list[Listener] = []
+        self._log_buf: dict[str, list[str]] = {}
+        self._push_pending: set[str] = set()
+        self._last_push: dict[str, float] = {}
+        self._push_handle: asyncio.TimerHandle | None = None
+        self._save_handle: asyncio.TimerHandle | None = None
+        self._speed: dict[str, tuple[float, int, float]] = {}
+        self._bg: set[asyncio.Task[Any]] = set()
+        self._shutting_down = False
+        self._load()
+
+    # ------------------------------------------------------------------ state
+
+    def _load(self) -> None:
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as exc:
+            self.logger.warning("Ignoring unreadable jobs.json: %s", exc)
+            return
+        jobs = raw.get("jobs") if isinstance(raw, dict) else None
+        if not isinstance(jobs, list):
+            return
+        changed = False
+        now = time.time()
+        for job in jobs:
+            if not isinstance(job, dict) or not isinstance(job.get("id"), str):
+                continue
+            self._jobs[job["id"]] = job
+            if job.get("status") in ACTIVE_STATUSES:
+                changed = True
+                self._recover(job, now)
+        self._prune()
+        if changed:
+            self._save_now()
+
+    def _recover(self, job: dict[str, Any], now: float) -> None:
+        """A job that was active when the plugin stopped."""
+        pid = int(job.get("_pid") or 0)
+        alive = _pid_matches(pid, str(job.get("_proc") or ""))
+        resumer = self._resumers.get(str(job.get("kind")))
+        if alive and resumer is not None and resumer(job):
+            job["detail"] = "Still running after a PocketScope restart"
+            return
+        if alive:
+            # Nobody can collect its output any more (e.g. an extractor writing
+            # into a staging dir): stop it rather than leave it running blind.
+            kill_process_group(pid, signal.SIGKILL)
+        job["status"] = "interrupted"
+        job["error"] = "PocketScope stopped while this job was running"
+        job["finished_at"] = now
+        job["updated_at"] = now
+        job.pop("_pid", None)
+        job.pop("_proc", None)
+        cleanup = job.pop("_cleanup", None)
+        if isinstance(cleanup, str):
+            self._remove_cleanup_dir(cleanup)
+
+    @staticmethod
+    def _remove_cleanup_dir(path_str: str) -> None:
+        p = Path(path_str)
+        # Only ever remove PocketScope's own hidden staging folders.
+        if p.name.startswith(".pocketscope-") and p.is_dir() and not p.is_symlink():
+            shutil.rmtree(p, ignore_errors=True)
+
+    def _prune(self) -> None:
+        finished = sorted(
+            (j for j in self._jobs.values() if j.get("status") in FINISHED_STATUSES),
+            key=lambda j: j.get("finished_at") or j.get("updated_at") or 0,
+            reverse=True,
+        )
+        for old in finished[KEEP_FINISHED:]:
+            self._jobs.pop(old["id"], None)
+            self._delete_log(old["id"])
+
+    def _save_now(self) -> None:
+        if self._save_handle is not None:
+            self._save_handle.cancel()
+            self._save_handle = None
+        payload = {"version": 1, "jobs": list(self._jobs.values())}
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=".jobs.", suffix=".tmp", dir=str(self.dir))
+            try:
+                os.chmod(tmp, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh, separators=(",", ":"))
+                os.replace(tmp, self.path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        except OSError as exc:
+            self.logger.warning("Could not save jobs.json: %s", exc)
+
+    def _save_soon(self) -> None:
+        if self._save_handle is None:
+            loop = asyncio.get_running_loop()
+            self._save_handle = loop.call_later(SAVE_INTERVAL, self._save_now)
+
+    # -------------------------------------------------------------------- logs
+
+    def _log_path(self, job_id: str) -> Path:
+        return self.log_dir / f"{job_id}.log"
+
+    def _delete_log(self, job_id: str) -> None:
+        self._log_buf.pop(job_id, None)
+        try:
+            self._log_path(job_id).unlink()
+        except OSError:
+            pass
+
+    def log(self, job_id: str, line: str) -> None:
+        if job_id not in self._jobs:
+            return
+        line = line.rstrip("\r\n")
+        if len(line) > 2000:
+            line = line[:2000] + "…"
+        stamp = time.strftime("%H:%M:%S")
+        self._log_buf.setdefault(job_id, []).append(f"{stamp} {line}\n")
+        self._schedule_push(job_id, immediate=False, push=False)
+
+    def _flush_log(self, job_id: str) -> None:
+        lines = self._log_buf.pop(job_id, None)
+        if not lines:
+            return
+        path = self._log_path(job_id)
+        try:
+            self.log_dir.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write("".join(lines))
+            if path.stat().st_size > LOG_CAP_BYTES:
+                self._trim_log(path)
+        except OSError as exc:
+            self.logger.debug("Job log write failed for %s: %s", job_id, exc)
+
+    @staticmethod
+    def _trim_log(path: Path) -> None:
+        with open(path, "rb") as fh:
+            fh.seek(-LOG_TRIM_TO_BYTES, os.SEEK_END)
+            tail = fh.read()
+        nl = tail.find(b"\n")
+        if nl != -1:
+            tail = tail[nl + 1 :]
+        tmp = path.with_suffix(".log.tmp")
+        with open(tmp, "wb") as fh:
+            fh.write(b"[earlier output trimmed]\n" + tail)
+        os.replace(tmp, path)
+
+    def read_log(self, job_id: str, tail: int = 200) -> list[str] | None:
+        if job_id not in self._jobs:
+            return None
+        self._flush_log(job_id)
+        tail = max(1, min(int(tail), 2000))
+        try:
+            with open(self._log_path(job_id), "r", encoding="utf-8", errors="replace") as fh:
+                return [ln.rstrip("\n") for ln in deque(fh, maxlen=tail)]
+        except OSError:
+            return []
+
+    # ---------------------------------------------------------------- pushing
+
+    def add_listener(self, listener: Listener) -> None:
+        self._listeners.append(listener)
+
+    def _emit(self, job_id: str) -> None:
+        job = self._jobs.get(job_id)
+        if job is None or not self._listeners:
+            return
+        snap = self.public(job)
+        loop = asyncio.get_running_loop()
+        for listener in list(self._listeners):
+            task = loop.create_task(listener(snap))
+            self._bg.add(task)
+            task.add_done_callback(self._bg.discard)
+
+    def _schedule_push(self, job_id: str, immediate: bool, push: bool = True) -> None:
+        """Push now on status changes; otherwise coalesce to ~4 Hz per job."""
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        if push:
+            if immediate or now - self._last_push.get(job_id, 0.0) >= PUSH_INTERVAL:
+                self._push_pending.discard(job_id)
+                self._last_push[job_id] = now
+                self._flush_log(job_id)
+                self._emit(job_id)
+                return
+            self._push_pending.add(job_id)
+        if self._push_handle is None:
+            self._push_handle = loop.call_later(PUSH_INTERVAL, self._flush_pending)
+
+    def _flush_pending(self) -> None:
+        self._push_handle = None
+        loop = asyncio.get_running_loop()
+        for job_id in list(self._log_buf):
+            self._flush_log(job_id)
+        pending = list(self._push_pending)
+        self._push_pending.clear()
+        for job_id in pending:
+            self._last_push[job_id] = loop.time()
+            self._emit(job_id)
+
+    # ------------------------------------------------------------------- API
+
+    @staticmethod
+    def public(job: dict[str, Any]) -> dict[str, Any]:
+        return {k: job.get(k) for k in _PUBLIC_FIELDS}
+
+    def get(self, job_id: str) -> dict[str, Any] | None:
+        job = self._jobs.get(job_id)
+        return self.public(job) if job else None
+
+    def list(self) -> list[dict[str, Any]]:
+        def key(j: dict[str, Any]) -> tuple[int, float]:
+            return (0 if j.get("status") in ACTIVE_STATUSES else 1, -(j.get("created_at") or 0))
+
+        return [self.public(j) for j in sorted(self._jobs.values(), key=key)]
+
+    def active_jobs(self) -> list[dict[str, Any]]:
+        return [self.public(j) for j in self._jobs.values() if j.get("status") in ACTIVE_STATUSES]
+
+    @property
+    def active_count(self) -> int:
+        return sum(1 for j in self._jobs.values() if j.get("status") in ACTIVE_STATUSES)
+
+    def create(
+        self,
+        kind: str,
+        title: str,
+        *,
+        root: str = "",
+        path: str = "",
+        target: str = "",
+        meta: dict[str, Any] | None = None,
+        status: str = "running",
+    ) -> dict[str, Any]:
+        now = time.time()
+        job_id = uuid.uuid4().hex[:12]
+        job: dict[str, Any] = {
+            "id": job_id,
+            "kind": kind,
+            "title": title,
+            "status": status,
+            "percent": 0,
+            "detail": "",
+            "speed_bps": 0,
+            "eta_s": None,
+            "bytes_done": 0,
+            "bytes_total": 0,
+            "root": root,
+            "path": path,
+            "target": target,
+            "created_at": now,
+            "updated_at": now,
+            "finished_at": None,
+            "error": "",
+            "meta": dict(meta or {}),
+        }
+        self._jobs[job_id] = job
+        self._save_now()
+        self._on_active_changed()
+        self._schedule_push(job_id, immediate=True)
+        return self.public(job)
+
+    def update(self, job_id: str, **fields: Any) -> None:
+        job = self._jobs.get(job_id)
+        if job is None:
+            return
+        if job.get("status") in FINISHED_STATUSES and "status" not in fields:
+            return  # late progress from a worker thread after the job ended
+        old_status = job.get("status")
+        meta = fields.pop("meta", None)
+        if isinstance(meta, dict):
+            job["meta"].update(meta)
+        for key, val in fields.items():
+            if key in _PUBLIC_FIELDS or key.startswith("_"):
+                job[key] = val
+        now = time.time()
+        job["updated_at"] = now
+        if "bytes_done" in fields:
+            self._update_speed(job, now)
+        if isinstance(job.get("percent"), (int, float)):
+            job["percent"] = max(0, min(100, int(job["percent"])))
+        status_changed = job.get("status") != old_status
+        if status_changed:
+            if job["status"] in FINISHED_STATUSES:
+                job["finished_at"] = now
+                job["speed_bps"] = 0
+                job["eta_s"] = None
+                job.pop("_pid", None)
+                job.pop("_proc", None)
+                job.pop("_cleanup", None)
+                self._speed.pop(job_id, None)
+                self._prune()
+            self._save_now()
+            self._on_active_changed()
+        else:
+            self._save_soon()
+        self._schedule_push(job_id, immediate=status_changed)
+
+    def _update_speed(self, job: dict[str, Any], now: float) -> None:
+        done = int(job.get("bytes_done") or 0)
+        prev = self._speed.get(job["id"])
+        if prev is None:
+            self._speed[job["id"]] = (now, done, 0.0)
+            return
+        t0, d0, ema = prev
+        dt = now - t0
+        if dt < 0.5:
+            return
+        rate = max(0.0, (done - d0) / dt)
+        ema = rate if ema == 0.0 else ema * 0.6 + rate * 0.4
+        self._speed[job["id"]] = (now, done, ema)
+        job["speed_bps"] = int(ema)
+        total = int(job.get("bytes_total") or 0)
+        job["eta_s"] = int((total - done) / ema) if ema > 0 and total > done else None
+
+    def _on_active_changed(self) -> None:
+        if self.inhibitor is not None and not self._shutting_down:
+            self.inhibitor.update(self.active_count)
+
+    def _attach_process(self, job_id: str, pid: int, proc_name: str) -> None:
+        rt = self._runtime.get(job_id)
+        if rt is not None:
+            rt.pgid = pid
+        job = self._jobs.get(job_id)
+        if job is not None:
+            job["_pid"] = pid
+            job["_proc"] = proc_name
+            self._save_now()
+        if rt is not None and rt.ctx.cancelled:
+            kill_process_group(pid, signal.SIGTERM)
+
+    def _detach_process(self, job_id: str) -> None:
+        rt = self._runtime.get(job_id)
+        if rt is not None:
+            rt.pgid = 0
+            if rt.kill_handle is not None:
+                rt.kill_handle.cancel()
+                rt.kill_handle = None
+        job = self._jobs.get(job_id)
+        if job is not None:
+            job.pop("_pid", None)
+            job.pop("_proc", None)
+
+    def start(
+        self,
+        kind: str,
+        title: str,
+        runner: Callable[[JobContext], Awaitable[dict[str, Any] | None]],
+        **create_kwargs: Any,
+    ) -> dict[str, Any]:
+        """Create a job and run ``runner(ctx)`` in the background.
+
+        The runner returns optional final fields (e.g. ``target``); raising
+        ``JobCancelled`` → ``cancelled``; an exception with a ``message``
+        attribute (``FileError``) → ``error`` with that text.
+        """
+        job = self.create(kind, title, **create_kwargs)
+        job_id = job["id"]
+        loop = asyncio.get_running_loop()
+        ctx = JobContext(self, job_id, loop)
+        rt = _Runtime(ctx)
+        self._runtime[job_id] = rt
+
+        async def wrapper() -> None:
+            final: dict[str, Any] = {}
+            try:
+                res = await runner(ctx)
+                if ctx.cancelled:
+                    raise JobCancelled()
+                final = {"status": "done", "percent": 100, "error": "", **(res or {})}
+            except JobCancelled:
+                final = self._cancel_fields()
+            except asyncio.CancelledError:
+                final = self._cancel_fields()
+                self.update(job_id, **final)
+                raise
+            except Exception as exc:  # noqa: BLE001 - every failure must end the job
+                if ctx.cancelled:
+                    final = self._cancel_fields()
+                else:
+                    msg = getattr(exc, "message", None) or str(exc) or exc.__class__.__name__
+                    final = {"status": "error", "error": str(msg)}
+                    self.log(job_id, f"ERROR: {msg}")
+            finally:
+                self._runtime.pop(job_id, None)
+                if rt.kill_handle is not None:
+                    rt.kill_handle.cancel()
+            self.update(job_id, **final)
+
+        rt.task = loop.create_task(wrapper())
+        return self.get(job_id) or job
+
+    def _cancel_fields(self) -> dict[str, Any]:
+        if self._shutting_down:
+            return {"status": "interrupted", "error": "PocketScope stopped while this job was running"}
+        return {"status": "cancelled", "error": "Cancelled"}
+
+    def cancel(self, job_id: str) -> bool:
+        """Request cancellation; kills the job's process group (TERM, then KILL)."""
+        rt = self._runtime.get(job_id)
+        if rt is None:
+            return False
+        rt.ctx.cancel_event.set()
+        self.update(job_id, detail="Cancelling…")
+        if rt.pgid:
+            kill_process_group(rt.pgid, signal.SIGTERM)
+            pgid = rt.pgid
+            loop = asyncio.get_running_loop()
+            rt.kill_handle = loop.call_later(KILL_GRACE, kill_process_group, pgid, signal.SIGKILL)
+        return True
+
+    def remove(self, job_id: str) -> bool:
+        job = self._jobs.get(job_id)
+        if job is None:
+            return False
+        if job.get("status") in ACTIVE_STATUSES:
+            raise ValueError("Job is still running")
+        self._jobs.pop(job_id, None)
+        self._delete_log(job_id)
+        self._last_push.pop(job_id, None)
+        self._save_now()
+        return True
+
+    async def wait(self, job_id: str) -> None:
+        rt = self._runtime.get(job_id)
+        if rt is not None and rt.task is not None:
+            await asyncio.gather(rt.task, return_exceptions=True)
+
+    async def shutdown(self, timeout: float = 2.0) -> None:
+        """Stop every running job (marked ``interrupted``) and release the inhibitor."""
+        self._shutting_down = True
+        tasks = []
+        for job_id, rt in list(self._runtime.items()):
+            rt.ctx.cancel_event.set()
+            if rt.pgid:
+                kill_process_group(rt.pgid, signal.SIGKILL)
+            if rt.task is not None:
+                tasks.append(rt.task)
+        if tasks:
+            done, pending = await asyncio.wait(tasks, timeout=timeout)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        if self._push_handle is not None:
+            self._push_handle.cancel()
+            self._flush_pending()
+        for job_id in list(self._log_buf):
+            self._flush_log(job_id)
+        self._save_now()
+        if self.inhibitor is not None:
+            await self.inhibitor.close()
+        self._shutting_down = False
