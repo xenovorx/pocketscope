@@ -278,6 +278,26 @@ class TestCollectorFixtures(unittest.IsolatedAsyncioTestCase):
         await col.sample()
         self.assertEqual(calls, 1)  # second call skipped during backoff
 
+    async def test_sleeping_hybrid_dgpu_is_not_woken(self) -> None:
+        proc, sysr = build_nvidia_desktop(self.base)
+        _w(sysr / "class" / "drm" / "card1" / "device" / "power" / "runtime_status", "suspended")
+        calls = 0
+
+        async def fake_smi() -> str:
+            nonlocal calls
+            calls += 1
+            return NVIDIA_OUT
+
+        col = TelemetryCollector(proc_root=proc, sys_root=sysr, nvidia_runner=fake_smi)
+        col.discover()
+        frame = await col.sample()
+        self.assertEqual(calls, 0)
+        self.assertTrue(frame["gpus"][0]["asleep"])
+        _w(sysr / "class" / "drm" / "card1" / "device" / "power" / "runtime_status", "active")
+        frame = await col.sample()
+        self.assertEqual(calls, 1)
+        self.assertEqual(frame["gpus"][0]["util"], 12)
+
     async def test_missing_trees_do_not_crash(self) -> None:
         col = TelemetryCollector(proc_root=self.base / "nope", sys_root=self.base / "nope", detect_nvidia=False)
         frame = await col.sample()

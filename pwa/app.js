@@ -601,17 +601,24 @@
     }
   }
 
-  function meter(pct) {
+  function meter(pct, invert) {
     const wrap = el("div", "meter");
+    if (invert) wrap.dataset.invert = "1";
     const fill = el("div");
     wrap.appendChild(fill);
     setMeter(wrap, pct);
     return wrap;
   }
 
+  function meterLevel(wrap, p) {
+    // Usage meters: high is bad. Battery meters (data-invert): low is bad.
+    if (wrap.dataset.invert) return p <= 10 ? " err" : p <= 20 ? " warn" : " ok";
+    return p >= 95 ? " err" : p >= 85 ? " warn" : "";
+  }
+
   function setMeter(wrap, pct) {
     const p = Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : 0;
-    wrap.className = p >= 95 ? "meter err" : p >= 85 ? "meter warn" : "meter";
+    wrap.className = `meter${meterLevel(wrap, p)}`;
     wrap.firstChild.style.width = `${p}%`;
   }
 
@@ -767,7 +774,7 @@
       card.sub.textContent = b.status || "";
       const r = el("div", "mon-row");
       const watts = Number.isFinite(b.power_w) ? ` · ${b.power_w.toFixed(1)} W` : "";
-      r.append(rowLine(b.name, `${fmtPct(b.percent)}%${watts}`), meter(b.percent));
+      r.append(rowLine(b.name, `${fmtPct(b.percent)}%${watts}`), meter(b.percent, true));
       card.rows.replaceChildren(r);
       return card.root;
     });

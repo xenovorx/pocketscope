@@ -582,3 +582,4 @@ body {
   font-size: 13px;
   color: var(--muted);
 }
+.meter.ok > div { background: var(--ok); }

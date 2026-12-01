@@ -279,16 +279,31 @@ def scan_amd_gpus(sys_root: Path, chips: Iterable[HwmonChip]) -> list[AmdGpu]:
     return gpus
 
 
-def has_nvidia_gpu(sys_root: Path) -> bool:
+def nvidia_devices(sys_root: Path) -> list[Path]:
     base = sys_root / "class" / "drm"
     try:
-        names = os.listdir(base)
+        names = sorted(os.listdir(base))
     except OSError:
-        return False
-    return any(
-        re.fullmatch(r"card\d+", n) and _read_text(base / n / "device" / "vendor") == "0x10de"
+        return []
+    return [
+        base / n / "device"
         for n in names
-    )
+        if re.fullmatch(r"card\d+", n) and _read_text(base / n / "device" / "vendor") == "0x10de"
+    ]
+
+
+def has_nvidia_gpu(sys_root: Path) -> bool:
+    return bool(nvidia_devices(sys_root))
+
+
+def nvidia_asleep(devices: list[Path]) -> bool:
+    """True when every NVIDIA card is runtime-suspended (hybrid laptops).
+
+    Calling nvidia-smi would wake the dGPU and cost battery, so skip it.
+    """
+    if not devices:
+        return False
+    return all(_read_text(d / "power" / "runtime_status") == "suspended" for d in devices)
 
 
 @dataclass
@@ -396,6 +411,7 @@ class TelemetryCollector:
         self._nvidia_fail_count = 0
         self._nvidia_retry_at = 0.0
         self._nvidia_last: list[dict[str, Any]] = []
+        self._nvidia_devices: list[Path] = []
 
     # -- discovery ---------------------------------------------------------
 
@@ -416,6 +432,7 @@ class TelemetryCollector:
             pass
         self._freq_paths = freq
         self.cpu.reset()
+        self._nvidia_devices = nvidia_devices(self.sys_root)
         if self._nvidia_runner is not None:
             self._nvidia_enabled = True
         elif self._detect_nvidia and has_nvidia_gpu(self.sys_root):
@@ -577,6 +594,22 @@ class TelemetryCollector:
     async def _nvidia_sample(self) -> list[dict[str, Any]]:
         if not self._nvidia_enabled or self._nvidia_runner is None:
             return []
+        if nvidia_asleep(self._nvidia_devices):
+            return [
+                {
+                    "id": "nvidia0",
+                    "vendor": "nvidia",
+                    "name": "NVIDIA GPU (asleep)",
+                    "util": 0,
+                    "temp_c": None,
+                    "vram_used": None,
+                    "vram_total": None,
+                    "power_w": None,
+                    "fan_percent": None,
+                    "fan_rpm": None,
+                    "asleep": True,
+                }
+            ]
         now = time.monotonic()
         if now < self._nvidia_retry_at:
             return []
