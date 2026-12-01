@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#0d1117">
+  <title>PocketScope</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="/icon.svg" alt="" width="24" height="24">
+      <div>
+        <div class="title">PocketScope</div>
+        <div id="host-label" class="subtitle">Connecting…</div>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <span id="conn-pill" class="pill pill-wait">Connecting</span>
+      <button id="logout-btn" class="btn-ghost" type="button">Log out</button>
+    </div>
+  </header>
+
+  <main class="main">
+    <section id="tab-home" class="panel active">
+      <div class="card">
+        <div class="card-kicker">Connection</div>
+        <h1 id="status-message" class="card-title">Checking status…</h1>
+        <p id="status-meta" class="card-meta"></p>
+      </div>
+      <div class="card">
+        <div class="card-kicker">Capabilities</div>
+        <ul class="cap-list">
+          <li><strong>Files</strong> — two-way browse, upload, download &amp; extract (Phase 2)</li>
+          <li><strong>Monitor</strong> — zero-idle live CPU, GPU, fans &amp; storage (Phase 3)</li>
+          <li><strong>Input</strong> — remote keyboard, clipboard &amp; trackpad (Phase 4)</li>
+        </ul>
+      </div>
+    </section>
+
+    <section id="tab-files" class="panel" hidden>
+      <div class="card">
+        <div class="card-kicker">Phase 2</div>
+        <h2>Files</h2>
+        <p class="card-meta">Two-way LAN file manager and safe archive extractor will live here.</p>
+      </div>
+    </section>
+
+    <section id="tab-monitor" class="panel" hidden>
+      <div class="card">
+        <div class="card-kicker">Phase 3</div>
+        <h2>Monitor</h2>
+        <p class="card-meta">Live hardware telemetry cards and sparklines will live here.</p>
+      </div>
+    </section>
+
+    <section id="tab-input" class="panel" hidden>
+      <div class="card">
+        <div class="card-kicker">Phase 4</div>
+        <h2>Input</h2>
+        <p class="card-meta">Remote text/clipboard sender and touch trackpad will live here.</p>
+      </div>
+    </section>
+  </main>
+
+  <nav class="tabbar" aria-label="Primary">
+    <button class="tab active" data-tab="home" type="button">Status</button>
+    <button class="tab" data-tab="files" type="button">Files</button>
+    <button class="tab" data-tab="monitor" type="button">Monitor</button>
+    <button class="tab" data-tab="input" type="button">Input</button>
+  </nav>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

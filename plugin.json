@@ -1,0 +1,11 @@
+{
+  "name": "PocketScope",
+  "author": "xenovorx",
+  "flags": [],
+  "api_version": 2,
+  "publish": {
+    "tags": ["utility", "file-manager", "telemetry", "remote", "pwa"],
+    "description": "QR-paired LAN companion PWA for file management, archive extraction, zero-idle hardware telemetry, and remote input without leaving Game Mode.",
+    "image": ""
+  }
+}

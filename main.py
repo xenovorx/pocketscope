@@ -1,0 +1,78 @@
+"""Decky Loader entrypoint for PocketScope."""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+import decky
+
+_PLUGIN_DIR = Path(getattr(decky, "DECKY_PLUGIN_DIR", Path(__file__).resolve().parent))
+_PY_MODULES = _PLUGIN_DIR / "py_modules"
+if str(_PY_MODULES) not in sys.path:
+    sys.path.insert(0, str(_PY_MODULES))
+
+from pocketscope.auth import SettingsStore  # noqa: E402
+from pocketscope.server import PocketScopeServer  # noqa: E402
+
+
+class Plugin:
+    """Decky v2 async plugin lifecycle and QAM RPC surface."""
+
+    server: PocketScopeServer | None = None
+    settings: SettingsStore | None = None
+
+    async def _main(self) -> None:
+        settings_dir = getattr(
+            decky,
+            "DECKY_PLUGIN_SETTINGS_DIR",
+            os.path.join(os.path.expanduser("~"), ".config", "pocketscope"),
+        )
+        self.settings = SettingsStore(settings_dir)
+        self.server = PocketScopeServer(
+            settings=self.settings,
+            pwa_dir=_PLUGIN_DIR / "pwa",
+            logger=decky.logger,
+        )
+        await self.server.start()
+
+    async def _unload(self) -> None:
+        if self.server is not None:
+            await self.server.stop()
+
+    async def get_state(self) -> dict:
+        if self.server is None:
+            return {"running": False, "error": "Server not initialized", "interfaces": [], "clients": 0}
+        return self.server.get_state()
+
+    async def set_selected_ip(self, ip: str) -> dict:
+        if self.settings is None or self.server is None:
+            return {"ok": False, "error": "Not initialized"}
+        self.settings.set_selected_ip(ip)
+        return {"ok": True, "state": self.server.get_state()}
+
+    async def set_port(self, port: int) -> dict:
+        if self.server is None:
+            return {"ok": False, "error": "Not initialized"}
+        try:
+            await self.server.restart(int(port))
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc), "state": self.server.get_state()}
+        state = self.server.get_state()
+        return {"ok": state["running"], "error": state["error"], "state": state}
+
+    async def set_pin(self, enabled: bool, pin: str = "") -> dict:
+        if self.settings is None or self.server is None:
+            return {"ok": False, "error": "Not initialized"}
+        try:
+            self.settings.set_pin(bool(enabled), pin if pin else None)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc), "state": self.server.get_state()}
+        return {"ok": True, "state": self.server.get_state()}
+
+    async def rotate_token(self) -> dict:
+        if self.server is None:
+            return {"ok": False, "error": "Not initialized"}
+        await self.server.rotate_token()
+        return {"ok": True, "state": self.server.get_state()}
