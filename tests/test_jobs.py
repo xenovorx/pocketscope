@@ -316,6 +316,41 @@ class TestIdleInhibitor(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(missing.active)
             self.assertIn("not found", missing.error)
 
+    async def test_pidfile_release_now_and_stale_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pidfile = Path(tmp) / "inhibit.pid"
+            inh = IdleInhibitor(command=[sys.executable, "-c", "import time; time.sleep(60)"], pidfile=pidfile)
+            inh.update(1)
+            await inh.wait_idle()
+            pid = inh._proc.pid
+            self.assertEqual(int(pidfile.read_text()), pid)
+            inh.release_now()  # synchronous: the lock is gone even if unload is killed next
+            self.assertFalse(pidfile.exists())
+            await _wait_for(lambda: _pid_gone(pid))
+            await inh.close()
+
+            # A lock left by a SIGKILLed instance: only a PocketScope systemd-inhibit is killed.
+            def fake_inhibit(who: str) -> subprocess.Popen:
+                script = f"exec -a systemd-inhibit bash -c 'sleep 60; :' bash --who={who}"
+                return subprocess.Popen(["bash", "-c", script], start_new_session=True)
+
+            stale = fake_inhibit("PocketScope")
+            other = fake_inhibit("SomeoneElse")
+            try:
+                for proc in (stale, other):  # wait until exec -a has renamed it
+                    await _wait_for(lambda p=proc: jobs_mod._pid_matches(p.pid, "systemd-inhibit"))
+                for proc in (other, stale):
+                    pidfile.write_text(f"{proc.pid}\n")
+                    IdleInhibitor(pidfile=pidfile)
+                    self.assertFalse(pidfile.exists())
+                stale.wait(timeout=5)
+                self.assertIsNone(other.poll())
+            finally:
+                for proc in (stale, other):
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+
     async def test_real_command_line(self) -> None:
         with mock.patch("pocketscope.jobs.shutil.which", side_effect=lambda n: f"/usr/bin/{n}"):
             cmd = IdleInhibitor()._build_command()

@@ -162,15 +162,51 @@ class IdleInhibitor:
         enabled: Callable[[], bool] | None = None,
         logger: logging.Logger | None = None,
         command: list[str] | None = None,
+        pidfile: str | os.PathLike[str] | None = None,
     ) -> None:
         self._enabled = enabled or (lambda: True)
         self.logger = logger or logging.getLogger("pocketscope")
         self._command = command
+        self.pidfile = Path(pidfile) if pidfile else None
         self._proc: asyncio.subprocess.Process | None = None
         self._want = False
         self._lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
         self.error = ""
+        self._cleanup_stale()
+
+    def _cleanup_stale(self) -> None:
+        """Kill a lock left behind by an instance that was SIGKILLed."""
+        if self.pidfile is None:
+            return
+        try:
+            pid = int(self.pidfile.read_text().strip() or 0)
+        except (OSError, ValueError):
+            return
+        try:
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError:
+            cmdline = b""
+        if _pid_matches(pid, "systemd-inhibit") and b"--who=PocketScope" in cmdline:
+            kill_process_group(pid, signal.SIGTERM)
+            self.logger.info("Removed a stale idle inhibit (pid %s)", pid)
+        self._clear_pidfile()
+
+    def _clear_pidfile(self) -> None:
+        if self.pidfile is not None:
+            try:
+                self.pidfile.unlink()
+            except OSError:
+                pass
+
+    def release_now(self) -> None:
+        """Synchronously drop the lock (first step of unload, can't hang)."""
+        self._want = False
+        proc = self._proc
+        if proc is not None and proc.returncode is None:
+            kill_process_group(proc.pid, signal.SIGTERM)
+            self.logger.info("Idle inhibit released (unload)")
+        self._clear_pidfile()
 
     @property
     def active(self) -> bool:
@@ -242,6 +278,12 @@ class IdleInhibitor:
         except asyncio.TimeoutError:
             self._proc = proc
             self.error = ""
+            if self.pidfile is not None:
+                try:
+                    self.pidfile.parent.mkdir(parents=True, exist_ok=True)
+                    self.pidfile.write_text(f"{proc.pid}\n")
+                except OSError:
+                    pass
             self.logger.info("Idle inhibit held (systemd-inhibit pid %s)", proc.pid)
             return True
         err = b""
@@ -258,6 +300,7 @@ class IdleInhibitor:
     async def _stop(self) -> None:
         proc = self._proc
         self._proc = None
+        self._clear_pidfile()
         if proc is None or proc.returncode is not None:
             return
         kill_process_group(proc.pid, signal.SIGTERM)
@@ -736,6 +779,9 @@ class JobManager:
     async def shutdown(self, timeout: float = 2.0) -> None:
         """Stop every running job (marked ``interrupted``) and release the inhibitor."""
         self._shutting_down = True
+        started = time.monotonic()
+        if self.inhibitor is not None:
+            self.inhibitor.release_now()
         tasks = []
         for job_id, rt in list(self._runtime.items()):
             rt.ctx.cancel_event.set()
@@ -744,11 +790,15 @@ class JobManager:
             if rt.task is not None:
                 tasks.append(rt.task)
         if tasks:
+            self.logger.info("Stopping %d running job(s)", len(tasks))
             done, pending = await asyncio.wait(tasks, timeout=timeout)
             for task in pending:
                 task.cancel()
             if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
+                await asyncio.wait(pending, timeout=1.0)
+            self.logger.info(
+                "Jobs stopped in %.2f s (%d needed a cancel)", time.monotonic() - started, len(pending)
+            )
         if self._push_handle is not None:
             self._push_handle.cancel()
             self._flush_pending()

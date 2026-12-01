@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 from pathlib import Path
@@ -45,8 +46,15 @@ class Plugin:
         await self.server.start()
 
     async def _unload(self) -> None:
-        if self.server is not None:
-            await self.server.stop()
+        if self.server is None:
+            return
+        decky.logger.info("Unloading PocketScope")
+        try:
+            # Decky SIGKILLs a plugin still alive 5 s after the stop request.
+            await asyncio.wait_for(self.server.stop(), timeout=4.0)
+            decky.logger.info("PocketScope unloaded")
+        except asyncio.TimeoutError:
+            decky.logger.warning("PocketScope unload timed out after 4 s")
 
     async def get_state(self) -> dict:
         if self.server is None:

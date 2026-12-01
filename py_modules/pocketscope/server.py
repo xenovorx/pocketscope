@@ -124,6 +124,7 @@ class PocketScopeServer:
             inhibitor=IdleInhibitor(
                 enabled=lambda: bool(self.settings.data.get("inhibit_sleep", True)),
                 logger=self.logger,
+                pidfile=self.settings.dir / "inhibit.pid",
             ),
         )
         self.jobs.add_listener(self._push_job)
@@ -686,8 +687,10 @@ class PocketScopeServer:
         ``stop_jobs=False`` (port change) keeps background jobs running."""
         if stop_jobs:
             await self.jobs.shutdown()
+        self.logger.debug("Unload: closing clients")
         await self.close_all_clients()
         await self.input.close()
+        self.logger.debug("Unload: stopping HTTP server")
         runner = self._runner
         self._runner = None
         self._site = None
