@@ -9,11 +9,14 @@ import secrets
 import socket
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from aiohttp import WSMsgType, web
 
 from . import __version__
+from .archives import ArchiveJobManager
 from .auth import PinRateLimiter, SessionSigner, SettingsStore, is_same_origin
+from .files import FileError, FileManager
 from .net import list_interfaces
 
 SESSION_COOKIE = "ps_session"
@@ -99,11 +102,14 @@ class PocketScopeServer:
         settings: SettingsStore,
         pwa_dir: Path,
         logger: logging.Logger | None = None,
+        file_manager: FileManager | None = None,
     ) -> None:
         self.settings = settings
         self.pwa_dir = Path(pwa_dir)
         self.logger = logger or logging.getLogger("pocketscope")
         self.rate_limiter = PinRateLimiter(max_attempts=5, window_seconds=60.0)
+        self.files = file_manager or FileManager(settings=self.settings)
+        self.archives = ArchiveJobManager(self.files)
         self._ws_clients: set[web.WebSocketResponse] = set()
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
@@ -112,7 +118,10 @@ class PocketScopeServer:
 
     def build_app(self) -> web.Application:
         """Create configured aiohttp Application (usable by tests too)."""
-        app = web.Application(middlewares=[self._auth_middleware])
+        app = web.Application(
+            middlewares=[self._auth_middleware],
+            client_max_size=2 * 1024 * 1024,
+        )
         app.router.add_get("/pair", self._handle_pair)
         app.router.add_get("/login", self._handle_login)
         app.router.add_post("/api/pair/pin", self._handle_pin_pair)
@@ -123,6 +132,14 @@ class PocketScopeServer:
         app.router.add_get("/static/{filename}", self._handle_static)
         app.router.add_get("/api/status", self._handle_status)
         app.router.add_post("/api/auth/logout", self._handle_logout)
+        app.router.add_get("/api/fs/list", self._handle_fs_list)
+        app.router.add_post("/api/fs/upload", self._handle_fs_upload)
+        app.router.add_get("/api/fs/download", self._handle_fs_download)
+        app.router.add_post("/api/fs/mkdir", self._handle_fs_mkdir)
+        app.router.add_post("/api/fs/rename", self._handle_fs_rename)
+        app.router.add_post("/api/fs/delete", self._handle_fs_delete)
+        app.router.add_post("/api/fs/extract", self._handle_fs_extract)
+        app.router.add_get("/api/fs/jobs/{job_id}", self._handle_fs_job)
         app.router.add_get("/ws", self._handle_ws)
         return app
 
@@ -283,6 +300,136 @@ class PocketScopeServer:
         resp.del_cookie(SESSION_COOKIE, path="/")
         return resp
 
+    async def broadcast_ws(self, payload: dict[str, Any]) -> None:
+        """Push a JSON message to all connected WebSocket clients."""
+        for ws in list(self._ws_clients):
+            try:
+                await ws.send_json(payload)
+            except Exception:
+                self._ws_clients.discard(ws)
+
+    @staticmethod
+    async def _read_json_body(request: web.Request) -> dict[str, Any]:
+        try:
+            data = await request.json()
+        except Exception as exc:
+            raise FileError(400, "Invalid JSON body") from exc
+        if not isinstance(data, dict):
+            raise FileError(400, "JSON object expected")
+        return data
+
+    async def _handle_fs_list(self, request: web.Request) -> web.StreamResponse:
+        root_id = request.query.get("root", "")
+        rel_path = request.query.get("path", "")
+        try:
+            listing = self.files.list_dir(root_id, rel_path)
+            return web.json_response(listing, headers={"Cache-Control": "no-store"})
+        except FileError as exc:
+            return web.json_response({"error": exc.message}, status=exc.status)
+
+    async def _handle_fs_upload(self, request: web.Request) -> web.StreamResponse:
+        root_id = request.query.get("root", "")
+        rel_path = request.query.get("path", "")
+        try:
+            _, target_dir = self.files.resolve_safe_path(root_id, rel_path)
+            if not target_dir.is_dir():
+                raise FileError(400, "Upload target is not a directory")
+            content_length = request.headers.get("Content-Length", "")
+            needed = int(content_length) if content_length.isdigit() else 0
+            self.files.check_free_space(target_dir, needed_bytes=needed)
+
+            reader = await request.multipart()
+            uploaded: list[dict[str, Any]] = []
+            while True:
+                field = await reader.next()
+                if field is None:
+                    break
+                if not field.filename:
+                    continue
+                saved = await self.files.save_upload_part(target_dir, field.filename, field)
+                uploaded.append(saved)
+            if not uploaded:
+                raise FileError(400, "No file uploaded")
+            return web.json_response({"ok": True, "files": uploaded}, headers={"Cache-Control": "no-store"})
+        except FileError as exc:
+            return web.json_response({"error": exc.message}, status=exc.status)
+
+    async def _handle_fs_download(self, request: web.Request) -> web.StreamResponse:
+        root_id = request.query.get("root", "")
+        rel_path = request.query.get("path", "")
+        try:
+            _, target = self.files.resolve_safe_path(root_id, rel_path)
+            if not target.exists():
+                raise FileError(404, "File not found")
+            if not target.is_file():
+                raise FileError(400, "Path is not a file")
+            ascii_name = target.name.encode("ascii", errors="replace").decode("ascii").replace('"', "_")
+            utf8_name = quote(target.name)
+            headers = {
+                "Content-Disposition": f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{utf8_name}',
+                "Cache-Control": "no-store",
+            }
+            return web.FileResponse(target, headers=headers)
+        except FileError as exc:
+            return web.json_response({"error": exc.message}, status=exc.status)
+
+    async def _handle_fs_mkdir(self, request: web.Request) -> web.StreamResponse:
+        try:
+            body = await self._read_json_body(request)
+            res = self.files.mkdir(
+                str(body.get("root", "")),
+                str(body.get("path", "")),
+                str(body.get("name", "")),
+            )
+            return web.json_response(res, headers={"Cache-Control": "no-store"})
+        except FileError as exc:
+            return web.json_response({"error": exc.message}, status=exc.status)
+
+    async def _handle_fs_rename(self, request: web.Request) -> web.StreamResponse:
+        try:
+            body = await self._read_json_body(request)
+            res = self.files.rename(
+                str(body.get("root", "")),
+                str(body.get("path", "")),
+                str(body.get("new_name", "")),
+            )
+            return web.json_response(res, headers={"Cache-Control": "no-store"})
+        except FileError as exc:
+            return web.json_response({"error": exc.message}, status=exc.status)
+
+    async def _handle_fs_delete(self, request: web.Request) -> web.StreamResponse:
+        try:
+            body = await self._read_json_body(request)
+            res = self.files.delete(
+                str(body.get("root", "")),
+                str(body.get("path", "")),
+            )
+            return web.json_response(res, headers={"Cache-Control": "no-store"})
+        except FileError as exc:
+            return web.json_response({"error": exc.message}, status=exc.status)
+
+    async def _handle_fs_extract(self, request: web.Request) -> web.StreamResponse:
+        try:
+            body = await self._read_json_body(request)
+            root_id = str(body.get("root", ""))
+            rel_path = str(body.get("path", ""))
+            mode = str(body.get("mode", "folder"))
+
+            async def on_update(job: dict[str, Any]) -> None:
+                await self.broadcast_ws({"type": "extract_job", "job": job})
+
+            job = await self.archives.start_extract(root_id, rel_path, mode=mode, on_update=on_update)
+            return web.json_response({"job": job}, status=202, headers={"Cache-Control": "no-store"})
+        except FileError as exc:
+            return web.json_response({"error": exc.message}, status=exc.status)
+
+    async def _handle_fs_job(self, request: web.Request) -> web.StreamResponse:
+        job_id = request.match_info.get("job_id", "")
+        job = self.archives.get_job(job_id)
+        if not job:
+            return web.json_response({"error": "Job not found"}, status=404)
+        return web.json_response({"job": job}, headers={"Cache-Control": "no-store"})
+
     async def _handle_ws(self, request: web.Request) -> web.StreamResponse:
         ws = web.WebSocketResponse(heartbeat=30.0)
         await ws.prepare(request)
@@ -341,6 +488,7 @@ class PocketScopeServer:
 
     async def stop(self) -> None:
         """Close all WebSocket clients and clean up AppRunner within Decky unload timeout."""
+        await self.archives.cancel_all()
         await self.close_all_clients()
         runner = self._runner
         self._runner = None

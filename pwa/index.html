@@ -42,12 +42,49 @@
     </section>
 
     <section id="tab-files" class="panel" hidden>
-      <div class="card">
-        <div class="card-kicker">Phase 2</div>
-        <h2>Files</h2>
-        <p class="card-meta">Two-way LAN file manager and safe archive extractor will live here.</p>
+      <div class="card fs-controls">
+        <div class="fs-root-row">
+          <select id="fs-root" class="select" aria-label="Storage root"></select>
+          <span id="fs-disk" class="fs-disk">—</span>
+        </div>
+        <div id="fs-breadcrumbs" class="breadcrumbs" aria-label="Breadcrumb"></div>
+        <div class="fs-toolbar">
+          <input id="fs-upload-input" type="file" multiple hidden>
+          <button id="fs-upload-btn" class="btn-primary" type="button">Upload</button>
+          <button id="fs-mkdir-btn" class="btn-secondary" type="button">+ Folder</button>
+          <button id="fs-refresh-btn" class="btn-secondary" type="button">Refresh</button>
+        </div>
       </div>
+
+      <div id="fs-upload-banner" class="card progress-card" hidden>
+        <div class="progress-head">
+          <span id="fs-upload-label">Uploading…</span>
+          <span id="fs-upload-pct">0%</span>
+        </div>
+        <div class="progress-track"><div id="fs-upload-bar" class="progress-fill"></div></div>
+      </div>
+
+      <div id="fs-job-banner" class="card progress-card" hidden>
+        <div class="progress-head">
+          <span id="fs-job-label">Extracting…</span>
+          <span id="fs-job-pct">0%</span>
+        </div>
+        <div class="progress-track"><div id="fs-job-bar" class="progress-fill"></div></div>
+      </div>
+
+      <div id="fs-error" class="card error-banner" hidden></div>
+      <div id="fs-list" class="card fs-list"></div>
     </section>
+
+    <div id="fs-sheet-backdrop" class="sheet-backdrop" hidden>
+      <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="fs-sheet-title">
+        <div class="sheet-head">
+          <h3 id="fs-sheet-title">Actions</h3>
+          <button id="fs-sheet-close" class="btn-ghost" type="button">Close</button>
+        </div>
+        <div id="fs-sheet-body" class="sheet-body"></div>
+      </div>
+    </div>
 
     <section id="tab-monitor" class="panel" hidden>
       <div class="card">
