@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 import logging
 import secrets
 import socket
@@ -18,6 +19,7 @@ from .archives import ArchiveJobManager
 from .auth import PinRateLimiter, SessionSigner, SettingsStore, is_same_origin
 from .files import FileError, FileManager
 from .net import list_interfaces
+from .telemetry import TelemetryCollector, TelemetryHub
 
 SESSION_COOKIE = "ps_session"
 _STATIC_ALLOWLIST = {
@@ -103,6 +105,7 @@ class PocketScopeServer:
         pwa_dir: Path,
         logger: logging.Logger | None = None,
         file_manager: FileManager | None = None,
+        telemetry: TelemetryHub | None = None,
     ) -> None:
         self.settings = settings
         self.pwa_dir = Path(pwa_dir)
@@ -110,6 +113,10 @@ class PocketScopeServer:
         self.rate_limiter = PinRateLimiter(max_attempts=5, window_seconds=60.0)
         self.files = file_manager or FileManager(settings=self.settings)
         self.archives = ArchiveJobManager(self.files)
+        self.telemetry = telemetry or TelemetryHub(
+            TelemetryCollector(storage_paths=self._storage_paths, logger=self.logger),
+            logger=self.logger,
+        )
         self._ws_clients: set[web.WebSocketResponse] = set()
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
@@ -142,6 +149,9 @@ class PocketScopeServer:
         app.router.add_get("/api/fs/jobs/{job_id}", self._handle_fs_job)
         app.router.add_get("/ws", self._handle_ws)
         return app
+
+    def _storage_paths(self) -> list[tuple[str, Path]]:
+        return [(root.label, root.path) for root in self.files.current_roots()]
 
     def _is_authenticated(self, request: web.Request) -> bool:
         cookie = request.cookies.get(SESSION_COOKIE)
@@ -447,18 +457,48 @@ class PocketScopeServer:
                 }
             )
             async for msg in ws:
-                if msg.type == WSMsgType.TEXT and msg.data == "ping":
-                    await ws.send_json({"type": "pong"})
+                if msg.type == WSMsgType.TEXT:
+                    await self._handle_ws_text(ws, msg.data)
                 elif msg.type == WSMsgType.ERROR:
                     break
         finally:
             self._ws_clients.discard(ws)
+            await self.telemetry.unsubscribe(ws)
         return ws
+
+    async def _handle_ws_text(self, ws: web.WebSocketResponse, data: str) -> None:
+        if data == "ping":
+            await ws.send_json({"type": "pong"})
+            return
+        if len(data) > 4096:
+            return
+        try:
+            msg = json.loads(data)
+        except ValueError:
+            return
+        if not isinstance(msg, dict):
+            return
+        kind = msg.get("type")
+        if kind == "ping":
+            await ws.send_json({"type": "pong"})
+        elif kind == "subscribe" and msg.get("topic") == "telemetry":
+
+            async def push(frame: dict[str, Any], _ws: web.WebSocketResponse = ws) -> None:
+                if _ws.closed:
+                    raise ConnectionResetError("WebSocket closed")
+                await _ws.send_json(frame)
+
+            self.telemetry.subscribe(ws, push)
+            await ws.send_json({"type": "telemetry_state", "active": True, "interval": self.telemetry.interval})
+        elif kind == "unsubscribe" and msg.get("topic") == "telemetry":
+            await self.telemetry.unsubscribe(ws)
+            await ws.send_json({"type": "telemetry_state", "active": False})
 
     async def close_all_clients(self) -> None:
         """Close all connected WebSocket clients promptly."""
         clients = list(self._ws_clients)
         self._ws_clients.clear()
+        await self.telemetry.stop()
         if not clients:
             return
         await asyncio.gather(
@@ -538,5 +578,6 @@ class PocketScopeServer:
             "pin_enabled": self.settings.pin_enabled,
             "has_pin": bool(self.settings.data.get("pin_hash")),
             "clients": len(self._ws_clients),
+            "monitor_clients": self.telemetry.subscriber_count,
             "token_epoch": self.settings.token_epoch,
         }

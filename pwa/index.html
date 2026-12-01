@@ -34,8 +34,8 @@
       <div class="card">
         <div class="card-kicker">Capabilities</div>
         <ul class="cap-list">
-          <li><strong>Files</strong> — two-way browse, upload, download &amp; extract (Phase 2)</li>
-          <li><strong>Monitor</strong> — zero-idle live CPU, GPU, fans &amp; storage (Phase 3)</li>
+          <li><strong>Files</strong> — two-way browse, upload, download &amp; extract</li>
+          <li><strong>Monitor</strong> — live CPU, GPU, fans &amp; storage (idle when no one watches)</li>
           <li><strong>Input</strong> — remote keyboard, clipboard &amp; trackpad (Phase 4)</li>
         </ul>
       </div>
@@ -87,11 +87,12 @@
     </div>
 
     <section id="tab-monitor" class="panel" hidden>
-      <div class="card">
-        <div class="card-kicker">Phase 3</div>
-        <h2>Monitor</h2>
-        <p class="card-meta">Live hardware telemetry cards and sparklines will live here.</p>
+      <div class="mon-head">
+        <span id="mon-pill" class="pill pill-wait">Paused</span>
+        <span id="mon-updated" class="mon-updated">Sensors are read only while this tab is open.</span>
       </div>
+      <div id="mon-alerts" class="card error-banner mon-alerts" role="alert" hidden></div>
+      <div id="mon-grid" class="mon-grid"></div>
     </section>
 
     <section id="tab-input" class="panel" hidden>

@@ -31,6 +31,7 @@ interface PocketScopeState {
   pin_enabled: boolean;
   has_pin: boolean;
   clients: number;
+  monitor_clients?: number;
   token_epoch?: number;
 }
 
@@ -228,7 +229,9 @@ function Content() {
 
   const statusText = state
     ? state.running
-      ? `Running on :${state.port} · ${state.clients} connected`
+      ? `Running on :${state.port} · ${state.clients} connected${
+          state.monitor_clients ? ` · ${state.monitor_clients} monitoring` : ""
+        }`
       : `Stopped${state.error ? `: ${state.error}` : ""}`
     : "Loading…";
 
