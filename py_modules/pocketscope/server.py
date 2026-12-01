@@ -686,7 +686,7 @@ class PocketScopeServer:
 
         ``stop_jobs=False`` (port change) keeps background jobs running."""
         if stop_jobs:
-            await self.jobs.shutdown()
+            await self.jobs.shutdown(timeout=0)
         self.logger.debug("Unload: closing clients")
         await self.close_all_clients()
         await self.input.close()

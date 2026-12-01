@@ -823,6 +823,12 @@ class JobManager:
         started = time.monotonic()
         self.shutdown_now()
         tasks = [rt.task for rt in self._runtime.values() if rt.task is not None]
+        if tasks and timeout <= 0:
+            # Plugin unload: everything is already killed and saved; awaiting
+            # here would hand control to Decky's spinning socket loop.
+            for task in tasks:
+                task.cancel()
+            tasks = []
         if tasks:
             self.logger.info("Stopping %d running job(s)", len(tasks))
             done, pending = await asyncio.wait(tasks, timeout=timeout)
