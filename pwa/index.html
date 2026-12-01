@@ -36,7 +36,7 @@
         <ul class="cap-list">
           <li><strong>Files</strong> — two-way browse, upload, download &amp; extract</li>
           <li><strong>Monitor</strong> — live CPU, GPU, fans &amp; storage (idle when no one watches)</li>
-          <li><strong>Input</strong> — remote keyboard, clipboard &amp; trackpad (Phase 4)</li>
+          <li><strong>Input</strong> — remote keyboard, clipboard &amp; trackpad</li>
         </ul>
       </div>
     </section>
@@ -96,10 +96,47 @@
     </section>
 
     <section id="tab-input" class="panel" hidden>
-      <div class="card">
-        <div class="card-kicker">Phase 4</div>
-        <h2>Input</h2>
-        <p class="card-meta">Remote text/clipboard sender and touch trackpad will live here.</p>
+      <div id="in-error" class="card error-banner" role="alert" hidden></div>
+
+      <div class="card in-card">
+        <div class="mon-card-head">
+          <span class="card-kicker">Text</span>
+          <span id="in-status" class="mon-sub"></span>
+        </div>
+        <textarea id="in-text" class="input-text in-textarea" rows="3" maxlength="2000"
+          placeholder="Type here, then send it to the console"
+          autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
+        <label class="in-check"><input id="in-enter" type="checkbox"> Press Enter after typing</label>
+        <div class="in-actions">
+          <button id="in-type" class="btn-primary" type="button">Type</button>
+          <button id="in-copy" class="btn-secondary" type="button">Copy</button>
+          <button id="in-paste" class="btn-secondary" type="button">Paste</button>
+          <button id="in-cancel" class="btn-danger" type="button" hidden>Stop</button>
+        </div>
+        <p class="in-hint"><strong>Type</strong> presses keys (US keyboard characters only). <strong>Copy</strong> puts the text on the console clipboard; <strong>Paste</strong> copies it and presses Ctrl+V (any language or emoji).</p>
+      </div>
+
+      <div class="card in-card">
+        <div class="mon-card-head"><span class="card-kicker">Keys</span></div>
+        <div id="in-keys" class="key-grid"></div>
+        <button id="in-fkeys-toggle" class="btn-ghost in-fkeys-toggle" type="button">F1–F12 ▾</button>
+        <div id="in-fkeys" class="key-grid fkeys" hidden></div>
+      </div>
+
+      <div class="card in-card">
+        <div class="mon-card-head">
+          <span class="card-kicker">Trackpad</span>
+          <label class="in-sens">Speed <input id="in-sens" type="range" min="0.5" max="4" step="0.25" value="1.5"></label>
+        </div>
+        <div id="in-pad" class="trackpad" aria-label="Trackpad: drag to move, tap to click, two-finger tap for right click, two-finger drag to scroll">
+          <span class="trackpad-hint">Drag to move · tap to click<br>2-finger tap: right click · 2-finger drag: scroll</span>
+        </div>
+        <div class="mouse-buttons">
+          <button class="btn-secondary" data-click="left" type="button">Left</button>
+          <button class="btn-secondary" data-click="middle" type="button">Middle</button>
+          <button class="btn-secondary" data-click="right" type="button">Right</button>
+          <button id="in-hold" class="btn-secondary" type="button" aria-pressed="false">Hold</button>
+        </div>
       </div>
     </section>
   </main>

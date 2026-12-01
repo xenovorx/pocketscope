@@ -865,6 +865,257 @@
 
   document.addEventListener("visibilitychange", updateMonitorSubscription);
 
+  // ---------------------------------------------------------------------
+  // Input tab (remote keyboard, clipboard, trackpad)
+  // ---------------------------------------------------------------------
+  const inError = document.getElementById("in-error");
+  const inStatus = document.getElementById("in-status");
+  const inText = document.getElementById("in-text");
+  const inEnter = document.getElementById("in-enter");
+  const inTypeBtn = document.getElementById("in-type");
+  const inCopyBtn = document.getElementById("in-copy");
+  const inPasteBtn = document.getElementById("in-paste");
+  const inCancelBtn = document.getElementById("in-cancel");
+  const inKeys = document.getElementById("in-keys");
+  const inFkeys = document.getElementById("in-fkeys");
+  const inFkeysToggle = document.getElementById("in-fkeys-toggle");
+  const inPad = document.getElementById("in-pad");
+  const inSens = document.getElementById("in-sens");
+  const inHold = document.getElementById("in-hold");
+
+  const QUICK_KEYS = [
+    ["Esc", "Esc"], ["Tab", "Tab"], ["Space", "Space"], ["⌫", "Backspace"],
+    ["←", "Left"], ["↑", "Up"], ["↓", "Down"], ["→", "Right"],
+    ["Enter", "Enter"], ["Del", "Delete"], ["PgUp", "PageUp"], ["PgDn", "PageDown"],
+    ["Ctrl+A", "Ctrl+A"], ["Ctrl+C", "Ctrl+C"], ["Ctrl+V", "Ctrl+V"], ["Ctrl+Z", "Ctrl+Z"],
+    ["Alt+Tab", "Alt+Tab"], ["Alt+Enter", "Alt+Enter"], ["Home", "Home"], ["Alt+F4", "Alt+F4", true],
+  ];
+
+  let inStatusLoaded = false;
+  let lastInputError = "";
+
+  function showInError(msg) {
+    lastInputError = msg || "";
+    inError.hidden = !msg;
+    inError.textContent = msg || "";
+  }
+
+  async function postInput(url, body) {
+    return apiJson(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  }
+
+  async function loadInputStatus() {
+    try {
+      const st = await apiJson("/api/input/status");
+      inStatusLoaded = true;
+      if (!st.available) showInError(`Keyboard and trackpad unavailable: ${st.error || "no access to /dev/uinput"}`);
+      else if (lastInputError.startsWith("Keyboard and trackpad unavailable")) showInError("");
+    } catch (err) {
+      showInError(err.message);
+    }
+  }
+
+  function setTextBusy(busy) {
+    inTypeBtn.disabled = busy;
+    inCopyBtn.disabled = busy;
+    inPasteBtn.disabled = busy;
+    inCancelBtn.hidden = !busy;
+  }
+
+  inTypeBtn.addEventListener("click", async () => {
+    const text = inText.value;
+    if (!text && !inEnter.checked) return;
+    showInError("");
+    setTextBusy(true);
+    inStatus.textContent = "Typing…";
+    try {
+      const res = await postInput("/api/input/text", { text, enter: inEnter.checked });
+      const skipped = res.skipped ? ` · ${res.skipped} skipped (use Paste)` : "";
+      inStatus.textContent = `${res.cancelled ? "Stopped after" : "Typed"} ${res.typed} chars${skipped}`;
+    } catch (err) {
+      inStatus.textContent = "";
+      showInError(err.message);
+    } finally {
+      setTextBusy(false);
+    }
+  });
+
+  inCancelBtn.addEventListener("click", () => {
+    void postInput("/api/input/cancel", {}).catch(() => {});
+  });
+
+  async function sendClipboard(paste) {
+    const text = inText.value;
+    if (!text) return;
+    showInError("");
+    setTextBusy(true);
+    inStatus.textContent = paste ? "Pasting…" : "Copying…";
+    try {
+      const res = await postInput("/api/input/clipboard", { text, paste });
+      inStatus.textContent = `${res.pasted ? "Pasted" : "Copied to console"} (${res.method})`;
+    } catch (err) {
+      inStatus.textContent = "";
+      showInError(err.message);
+    } finally {
+      setTextBusy(false);
+    }
+  }
+
+  inCopyBtn.addEventListener("click", () => void sendClipboard(false));
+  inPasteBtn.addEventListener("click", () => void sendClipboard(true));
+
+  function keyButton(label, combo, danger) {
+    const btn = el("button", danger ? "danger" : "", label);
+    btn.type = "button";
+    let armedTimer = null;
+    btn.addEventListener("click", async () => {
+      if (danger && !armedTimer) {
+        btn.textContent = "Tap again";
+        armedTimer = window.setTimeout(() => {
+          armedTimer = null;
+          btn.textContent = label;
+        }, 2500);
+        return;
+      }
+      if (armedTimer) {
+        window.clearTimeout(armedTimer);
+        armedTimer = null;
+        btn.textContent = label;
+      }
+      btn.classList.add("flash");
+      window.setTimeout(() => btn.classList.remove("flash"), 150);
+      try {
+        await postInput("/api/input/key", { key: combo });
+      } catch (err) {
+        showInError(err.message);
+      }
+    });
+    return btn;
+  }
+
+  for (const [label, combo, danger] of QUICK_KEYS) inKeys.appendChild(keyButton(label, combo, danger));
+  for (let i = 1; i <= 12; i += 1) inFkeys.appendChild(keyButton(`F${i}`, `F${i}`));
+  inFkeysToggle.addEventListener("click", () => {
+    inFkeys.hidden = !inFkeys.hidden;
+    inFkeysToggle.textContent = inFkeys.hidden ? "F1–F12 ▾" : "F1–F12 ▴";
+  });
+
+  // Trackpad -----------------------------------------------------------
+  const SENS_KEY = "pocketscope.trackpadSpeed";
+  const savedSens = Number(localStorage.getItem(SENS_KEY));
+  if (Number.isFinite(savedSens) && savedSens > 0) inSens.value = String(savedSens);
+  inSens.addEventListener("change", () => localStorage.setItem(SENS_KEY, inSens.value));
+
+  const pad = {
+    pointers: new Map(),
+    maxPointers: 0,
+    startAt: 0,
+    travel: 0,
+    pendingX: 0,
+    pendingY: 0,
+    scrollAcc: 0,
+    pendingScroll: 0,
+    frame: 0,
+    holding: false,
+  };
+  const SCROLL_STEP_PX = 24;
+  const TAP_MS = 250;
+  const TAP_TRAVEL_PX = 10;
+
+  function flushPad() {
+    pad.frame = 0;
+    if (pad.pendingX || pad.pendingY) {
+      sendWs({ type: "pointer", dx: Math.round(pad.pendingX * 100) / 100, dy: Math.round(pad.pendingY * 100) / 100 });
+      pad.pendingX = 0;
+      pad.pendingY = 0;
+    }
+    if (pad.pendingScroll) {
+      sendWs({ type: "scroll", dy: pad.pendingScroll });
+      pad.pendingScroll = 0;
+    }
+  }
+
+  function scheduleFlush() {
+    if (!pad.frame) pad.frame = window.requestAnimationFrame(flushPad);
+  }
+
+  inPad.addEventListener("pointerdown", (ev) => {
+    ev.preventDefault();
+    inPad.setPointerCapture(ev.pointerId);
+    if (pad.pointers.size === 0) {
+      pad.startAt = performance.now();
+      pad.travel = 0;
+      pad.maxPointers = 0;
+      pad.scrollAcc = 0;
+    }
+    pad.pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    pad.maxPointers = Math.max(pad.maxPointers, pad.pointers.size);
+    inPad.classList.add("active");
+  });
+
+  inPad.addEventListener("pointermove", (ev) => {
+    const prev = pad.pointers.get(ev.pointerId);
+    if (!prev) return;
+    ev.preventDefault();
+    const dx = ev.clientX - prev.x;
+    const dy = ev.clientY - prev.y;
+    prev.x = ev.clientX;
+    prev.y = ev.clientY;
+    pad.travel += Math.abs(dx) + Math.abs(dy);
+
+    if (pad.pointers.size >= 2) {
+      // Two-finger drag scrolls; use only the first finger's motion.
+      if (ev.pointerId !== pad.pointers.keys().next().value) return;
+      pad.scrollAcc += dy;
+      const steps = Math.trunc(pad.scrollAcc / SCROLL_STEP_PX);
+      if (steps) {
+        pad.scrollAcc -= steps * SCROLL_STEP_PX;
+        pad.pendingScroll += steps;
+        scheduleFlush();
+      }
+      return;
+    }
+    const speed = Math.hypot(dx, dy);
+    const factor = Number(inSens.value) * (1 + Math.min(1.5, speed / 25));
+    pad.pendingX += dx * factor;
+    pad.pendingY += dy * factor;
+    scheduleFlush();
+  });
+
+  function endPointer(ev) {
+    if (!pad.pointers.has(ev.pointerId)) return;
+    pad.pointers.delete(ev.pointerId);
+    if (pad.pointers.size > 0) return;
+    inPad.classList.remove("active");
+    const quick = performance.now() - pad.startAt < TAP_MS && pad.travel < TAP_TRAVEL_PX;
+    if (quick && ev.type === "pointerup") {
+      sendWs({ type: "click", button: pad.maxPointers >= 2 ? "right" : "left" });
+    }
+  }
+
+  inPad.addEventListener("pointerup", endPointer);
+  inPad.addEventListener("pointercancel", endPointer);
+  inPad.addEventListener("contextmenu", (ev) => ev.preventDefault());
+
+  for (const btn of document.querySelectorAll("[data-click]")) {
+    btn.addEventListener("click", () => sendWs({ type: "click", button: btn.dataset.click }));
+  }
+
+  function setHold(on) {
+    pad.holding = on;
+    inHold.setAttribute("aria-pressed", on ? "true" : "false");
+    inHold.textContent = on ? "Release" : "Hold";
+  }
+
+  inHold.addEventListener("click", () => {
+    const next = !pad.holding;
+    if (sendWs({ type: "button", button: "left", down: next })) setHold(next);
+  });
+
   function selectTab(name) {
     activeTab = name;
     for (const btn of tabs) {
@@ -879,6 +1130,7 @@
       void loadDir(fsState.root, fsState.path);
     }
     updateMonitorSubscription();
+    if (name === "input" && !inStatusLoaded) void loadInputStatus();
   }
 
   for (const btn of tabs) {
@@ -920,6 +1172,8 @@
           hostLabel.textContent = msg.hostname;
         } else if (msg.type === "extract_job" && msg.job) {
           updateExtractJobUI(msg.job);
+        } else if (msg.type === "input_error") {
+          if (msg.error !== lastInputError) showInError(msg.error);
         } else if (msg.type === "telemetry") {
           if (monState.subscribed) handleTelemetry(msg);
         }
@@ -928,6 +1182,7 @@
       }
     });
     ws.addEventListener("close", (ev) => {
+      if (pad.holding) setHold(false); // the server releases held buttons on disconnect
       if (monState.subscribed) {
         monState.subscribed = false;
         setMonPill("wait", "Reconnecting");

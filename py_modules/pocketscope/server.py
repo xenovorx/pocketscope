@@ -16,10 +16,12 @@ from aiohttp import WSMsgType, web
 
 from . import __version__
 from .archives import ArchiveJobManager
+from .clipboard import ClipboardBridge, ClipboardError
 from .auth import PinRateLimiter, SessionSigner, SettingsStore, is_same_origin
 from .files import FileError, FileManager
 from .net import list_interfaces
 from .telemetry import TelemetryCollector, TelemetryHub
+from .uinput_hid import InputError, VirtualInput
 
 SESSION_COOKIE = "ps_session"
 _STATIC_ALLOWLIST = {
@@ -106,6 +108,8 @@ class PocketScopeServer:
         logger: logging.Logger | None = None,
         file_manager: FileManager | None = None,
         telemetry: TelemetryHub | None = None,
+        virtual_input: VirtualInput | None = None,
+        clipboard: ClipboardBridge | None = None,
     ) -> None:
         self.settings = settings
         self.pwa_dir = Path(pwa_dir)
@@ -117,7 +121,10 @@ class PocketScopeServer:
             TelemetryCollector(storage_paths=self._storage_paths, logger=self.logger),
             logger=self.logger,
         )
+        self.input = virtual_input or VirtualInput(logger=self.logger)
+        self.clipboard = clipboard or ClipboardBridge(logger=self.logger)
         self._ws_clients: set[web.WebSocketResponse] = set()
+        self._ws_buttons: dict[web.WebSocketResponse, set[str]] = {}
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
         self.running = False
@@ -147,6 +154,11 @@ class PocketScopeServer:
         app.router.add_post("/api/fs/delete", self._handle_fs_delete)
         app.router.add_post("/api/fs/extract", self._handle_fs_extract)
         app.router.add_get("/api/fs/jobs/{job_id}", self._handle_fs_job)
+        app.router.add_get("/api/input/status", self._handle_input_status)
+        app.router.add_post("/api/input/text", self._handle_input_text)
+        app.router.add_post("/api/input/key", self._handle_input_key)
+        app.router.add_post("/api/input/clipboard", self._handle_input_clipboard)
+        app.router.add_post("/api/input/cancel", self._handle_input_cancel)
         app.router.add_get("/ws", self._handle_ws)
         return app
 
@@ -441,6 +453,85 @@ class PocketScopeServer:
             return web.json_response({"error": "Job not found"}, status=404)
         return web.json_response({"job": job}, headers={"Cache-Control": "no-store"})
 
+    @staticmethod
+    async def _input_body(request: web.Request) -> dict[str, Any]:
+        try:
+            data = await request.json()
+        except Exception as exc:
+            raise InputError(400, "Invalid JSON body") from exc
+        if not isinstance(data, dict):
+            raise InputError(400, "JSON object expected")
+        return data
+
+    async def _handle_input_status(self, _request: web.Request) -> web.StreamResponse:
+        status = self.input.status()
+        status["clipboard_tools"] = self.clipboard.cli_tools()
+        return web.json_response(status, headers={"Cache-Control": "no-store"})
+
+    async def _handle_input_text(self, request: web.Request) -> web.StreamResponse:
+        try:
+            body = await self._input_body(request)
+            text = body.get("text", "")
+            if not isinstance(text, str):
+                raise InputError(400, "text must be a string")
+            res = await self.input.type_text(text, enter=bool(body.get("enter", False)))
+            return web.json_response(res, headers={"Cache-Control": "no-store"})
+        except InputError as exc:
+            return web.json_response({"error": exc.message}, status=exc.status)
+
+    async def _handle_input_key(self, request: web.Request) -> web.StreamResponse:
+        try:
+            body = await self._input_body(request)
+            res = await self.input.press_combo(str(body.get("key", "")))
+            return web.json_response(res, headers={"Cache-Control": "no-store"})
+        except InputError as exc:
+            return web.json_response({"error": exc.message}, status=exc.status)
+
+    async def _handle_input_cancel(self, _request: web.Request) -> web.StreamResponse:
+        return web.json_response({"ok": True, "cancelled": self.input.cancel_typing()})
+
+    async def _handle_input_clipboard(self, request: web.Request) -> web.StreamResponse:
+        try:
+            body = await self._input_body(request)
+            text = body.get("text", "")
+            if not isinstance(text, str):
+                raise InputError(400, "text must be a string")
+            res = await self.clipboard.set_text(text)
+            res["pasted"] = False
+            if body.get("paste"):
+                await asyncio.sleep(0.05)
+                await self.input.press_combo("Ctrl+V")
+                res["pasted"] = True
+            return web.json_response(res, headers={"Cache-Control": "no-store"})
+        except (InputError, ClipboardError) as exc:
+            return web.json_response({"error": exc.message}, status=exc.status)
+
+    async def _handle_ws_input(self, ws: web.WebSocketResponse, kind: str, msg: dict[str, Any]) -> None:
+        def num(key: str) -> float:
+            val = msg.get(key, 0)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or val != val:
+                return 0.0
+            return float(val)
+
+        try:
+            if kind == "pointer":
+                await self.input.move(num("dx"), num("dy"))
+            elif kind == "scroll":
+                await self.input.scroll(int(num("dy")), int(num("dx")))
+            elif kind == "click":
+                await self.input.click(str(msg.get("button", "left")))
+            elif kind == "button":
+                name = str(msg.get("button", "left"))
+                down = bool(msg.get("down"))
+                await self.input.button(name, down)
+                held = self._ws_buttons.setdefault(ws, set())
+                if down:
+                    held.add(name)
+                else:
+                    held.discard(name)
+        except InputError as exc:
+            await ws.send_json({"type": "input_error", "error": exc.message})
+
     async def _handle_ws(self, request: web.Request) -> web.StreamResponse:
         if not is_same_origin(request):
             return web.json_response({"error": "Cross-origin WebSocket rejected"}, status=403)
@@ -464,6 +555,11 @@ class PocketScopeServer:
         finally:
             self._ws_clients.discard(ws)
             await self.telemetry.unsubscribe(ws)
+            for name in self._ws_buttons.pop(ws, set()):
+                try:
+                    await self.input.button(name, False)
+                except InputError:
+                    pass
         return ws
 
     async def _handle_ws_text(self, ws: web.WebSocketResponse, data: str) -> None:
@@ -490,6 +586,8 @@ class PocketScopeServer:
 
             self.telemetry.subscribe(ws, push)
             await ws.send_json({"type": "telemetry_state", "active": True, "interval": self.telemetry.interval})
+        elif kind in ("pointer", "scroll", "click", "button"):
+            await self._handle_ws_input(ws, kind, msg)
         elif kind == "unsubscribe" and msg.get("topic") == "telemetry":
             await self.telemetry.unsubscribe(ws)
             await ws.send_json({"type": "telemetry_state", "active": False})
@@ -533,6 +631,7 @@ class PocketScopeServer:
         """Close all WebSocket clients and clean up AppRunner within Decky unload timeout."""
         await self.archives.cancel_all()
         await self.close_all_clients()
+        await self.input.close()
         runner = self._runner
         self._runner = None
         self._site = None

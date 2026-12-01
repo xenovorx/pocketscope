@@ -583,3 +583,114 @@ body {
   color: var(--muted);
 }
 .meter.ok > div { background: var(--ok); }
+
+/* Input tab */
+.in-card { display: flex; flex-direction: column; gap: 10px; }
+
+.in-textarea {
+  resize: vertical;
+  min-height: 84px;
+  font-family: inherit;
+  line-height: 1.4;
+  font-size: 16px; /* >= 16px stops iOS from zooming on focus */
+}
+
+.in-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.in-check input { width: 18px; height: 18px; }
+
+.in-actions {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+
+.in-actions .btn-danger { grid-column: 1 / -1; }
+
+.in-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.in-hint strong { color: var(--text); font-weight: 600; }
+
+.key-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
+
+.key-grid button {
+  min-height: 44px;
+  padding: 6px 4px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.key-grid button:active,
+.key-grid button.flash { background: rgba(47, 129, 247, 0.25); border-color: var(--accent); }
+.key-grid button.danger { color: #ff7b72; border-color: rgba(248, 81, 73, 0.45); }
+.key-grid.fkeys { grid-template-columns: repeat(6, 1fr); }
+
+.in-fkeys-toggle { align-self: flex-start; }
+
+.in-sens {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.in-sens input { width: 110px; }
+
+.trackpad {
+  position: relative;
+  height: 46vh;
+  min-height: 220px;
+  max-height: 440px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background:
+    radial-gradient(circle at 50% 40%, rgba(47, 129, 247, 0.08), transparent 70%),
+    var(--bg);
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  display: grid;
+  place-items: center;
+}
+
+.trackpad.active { border-color: var(--accent); }
+
+.trackpad-hint {
+  font-size: 12px;
+  color: var(--muted);
+  text-align: center;
+  line-height: 1.6;
+  pointer-events: none;
+}
+
+.mouse-buttons {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+}
+
+.mouse-buttons button { touch-action: manipulation; }
+.mouse-buttons button[aria-pressed="true"] { background: rgba(47, 129, 247, 0.25); border-color: var(--accent); color: #58a6ff; }
