@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import os
 import shutil
 import stat
 import subprocess
@@ -52,6 +53,12 @@ class TestArchiveExtraction(unittest.IsolatedAsyncioTestCase):
         await self.client.close()
         self._tmp.cleanup()
 
+    @staticmethod
+    def _umask() -> int:
+        mask = os.umask(0o022)
+        os.umask(mask)
+        return mask
+
     async def _wait_job(self, job_id: str) -> dict:
         for _ in range(80):
             r = await self.client.get(f"/api/fs/jobs/{job_id}")
@@ -78,6 +85,7 @@ class TestArchiveExtraction(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(job["status"], "done")
         self.assertEqual(job["name"], "pack.zip")
         self.assertEqual(job["target"], "pack")
+        self.assertEqual((self.root_dir / "pack").stat().st_mode & 0o777, 0o777 & ~self._umask())
         self.assertEqual(job["files_total"], 2)
         self.assertEqual(job["percent"], 100)
         self.assertEqual((self.root_dir / "pack" / "sub" / "hello.txt").read_text(encoding="utf-8"), "world")

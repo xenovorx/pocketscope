@@ -530,11 +530,19 @@ async def _extract_external(
     await run_extractor(cmd, ctx, tool=tool, total_files=total_files, total_size=total_size)
 
 
+def _current_umask() -> int:
+    mask = os.umask(0o022)
+    os.umask(mask)
+    return mask
+
+
 def _place(staging: Path, dest_parent: Path, mode: str, archive_name: str) -> Path:
     verify_staging_tree(staging)
     if mode == "folder":
         target_dir = _unique_folder(dest_parent, archive_stem(archive_name))
         os.replace(staging, target_dir)
+        # mkdtemp made the staging dir 0700; give the result normal permissions.
+        os.chmod(target_dir, 0o777 & ~_current_umask())
         return target_dir
     for child in list(staging.iterdir()):
         _merge_move(child, dest_parent / child.name)
