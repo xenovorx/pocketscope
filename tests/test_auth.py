@@ -101,7 +101,8 @@ class TestServerAuth(unittest.IsolatedAsyncioTestCase):
         cookie = good.cookies.get(SESSION_COOKIE)
         self.assertIsNotNone(cookie)
         self.assertTrue(cookie["httponly"])
-        self.assertEqual(cookie["samesite"], "Strict")
+        self.assertEqual(cookie["samesite"], "Lax")
+        self.assertEqual(int(cookie["max-age"]), 30 * 24 * 3600)
 
         r_index = await self.client.get("/")
         self.assertEqual(r_index.status, 200)
@@ -175,6 +176,12 @@ class TestServerAuth(unittest.IsolatedAsyncioTestCase):
             headers={"Sec-Fetch-Site": "cross-site"},
         )
         self.assertEqual(evil_fetch.status, 403)
+
+        evil_ws = await self.client.get(
+            "/ws",
+            headers={"Origin": "http://evil.example"},
+        )
+        self.assertEqual(evil_ws.status, 403)
 
         r_out = await self.client.post(
             "/api/auth/logout",

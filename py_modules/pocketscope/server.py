@@ -160,7 +160,8 @@ class PocketScopeServer:
             SESSION_COOKIE,
             value,
             httponly=True,
-            samesite="Strict",
+            samesite="Lax",
+            max_age=30 * 24 * 3600,
             path="/",
         )
 
@@ -431,6 +432,8 @@ class PocketScopeServer:
         return web.json_response({"job": job}, headers={"Cache-Control": "no-store"})
 
     async def _handle_ws(self, request: web.Request) -> web.StreamResponse:
+        if not is_same_origin(request):
+            return web.json_response({"error": "Cross-origin WebSocket rejected"}, status=403)
         ws = web.WebSocketResponse(heartbeat=30.0)
         await ws.prepare(request)
         self._ws_clients.add(ws)
