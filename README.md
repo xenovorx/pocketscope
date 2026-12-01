@@ -3,7 +3,7 @@
 A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin that turns your phone into a companion for a Game Mode console (Steam Deck, SteamOS, CachyOS Handheld and other Gamescope sessions). Scan a QR code in the Quick Access Menu and your phone's browser gets:
 
 - **Files**: browse the console, upload and download in both directions, make folders, rename, delete, and extract `.zip`, `.tar.*`, `.7z` and `.rar` archives.
-- **Jobs**: long tasks (archive extraction) run on the console with live progress, a log and Cancel. They keep going when the phone locks or the page closes, and the console is kept awake (`systemd-inhibit --what=idle`) only while a job runs.
+- **Jobs**: long tasks (archive extraction) run on the console with live progress, a log and Cancel. They keep going when the phone locks or the page closes, and while a job runs PocketScope holds a logind idle inhibitor (`systemd-inhibit --what=idle`), released as soon as the last job ends.
 - **Monitor**: live CPU, GPU, VRAM, RAM, fans, drive temperatures, storage and battery. Sensors are only read while a phone has this tab open, so an unwatched console pays nothing.
 - **Input**: type text into Steam or a game, set the console clipboard (any language or emoji) and paste it, quick keys (Esc, arrows, Alt+Enter, F1–F12…), and a touch trackpad.
 
