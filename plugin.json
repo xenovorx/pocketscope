@@ -4,8 +4,8 @@
   "flags": [],
   "api_version": 2,
   "publish": {
-    "tags": ["utility", "file-manager", "telemetry", "remote", "pwa"],
-    "description": "QR-paired LAN companion PWA for file management, archive extraction, zero-idle hardware telemetry, and remote input without leaving Game Mode.",
-    "image": ""
+    "tags": ["utility", "file-manager", "monitoring", "remote", "phone"],
+    "description": "Pair your phone with a QR code: browse, transfer and extract files, watch live hardware stats, and type, paste or use a trackpad on the console from your phone's browser.",
+    "image": "https://raw.githubusercontent.com/xenovorx/pocketscope/main/assets/screenshots/monitor.png"
   }
 }

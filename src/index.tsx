@@ -10,7 +10,6 @@ import {
   ToggleField,
   staticClasses,
 } from "@decky/ui";
-import { FaMobileAlt } from "react-icons/fa";
 import { encode } from "uqr";
 
 interface NetInterface {
@@ -340,10 +339,18 @@ function Content() {
   );
 }
 
+/** Simple phone glyph (own artwork, so no icon-font licence to carry). */
+const PhoneIcon = () => (
+  <svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" strokeWidth={2} aria-hidden="true">
+    <rect x="6" y="2" width="12" height="20" rx="2.5" />
+    <line x1="10.5" y1="18.5" x2="13.5" y2="18.5" strokeLinecap="round" />
+  </svg>
+);
+
 export default definePlugin(() => ({
   name: "PocketScope",
   titleView: <div className={staticClasses.Title}>PocketScope</div>,
   content: <Content />,
-  icon: <FaMobileAlt />,
+  icon: <PhoneIcon />,
   onDismount() {},
 }));

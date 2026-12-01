@@ -41,7 +41,7 @@ class TestArchiveExtraction(unittest.IsolatedAsyncioTestCase):
             roots=[FileRoot(id="test", label="Test", path=self.root_dir)],
             min_free_bytes=1024,
         )
-        self.server = PocketScopeServer(self.settings, ROOT / "pwa", file_manager=self.fm)
+        self.server = PocketScopeServer(self.settings, ROOT / "defaults" / "pwa", file_manager=self.fm)
         self.client = TestClient(TestServer(self.server.build_app()))
         await self.client.start_server()
         r_pair = await self.client.get(f"/pair?t={self.settings.token}", allow_redirects=False)

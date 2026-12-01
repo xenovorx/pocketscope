@@ -11,9 +11,6 @@ importers:
       '@decky/api':
         specifier: ^1.1.3
         version: 1.1.3
-      react-icons:
-        specifier: ^5.3.0
-        version: 5.7.0(react@19.3.1)
       tslib:
         specifier: ^2.7.0
         version: 2.9.1
@@ -788,15 +785,6 @@ packages:
 
   queue-microtask@1.2.3:
     resolution: {integrity: sha512-NuaNSa6flKT5JaSYQzJok04JzTL1CA6aGhv5rfLW3PgqA+M2ChpZQnAC8h8i4ZFkBS8X5RqkDBHA7r4hej3K9A==}
-
-  react-icons@5.7.0:
-    resolution: {integrity: sha512-LBLy340Rzqy6+/yVhZKT3B/QpP1BZaesGqasf09HPOBzRarcDIFH0WwXlXQfE7q7ipxK4MSiC5DIBWURCny6fw==}
-    peerDependencies:
-      react: '*'
-
-  react@19.3.1:
-    resolution: {integrity: sha512-QNhWdt7nrgVWWQG58QuGsAR3jv3Hbe4mb4vz7w2csnHavciZJgda1CPNaldF6eVxv90ud3jUXpKlHL69gO38yw==}
-    engines: {node: '>=0.10.0'}
 
   require-from-string@2.0.2:
     resolution: {integrity: sha512-Xf0nWe6RseziFMu+Ap9biiUbmplq6S9/p+7w7YXP/JBHhrUDDUhwa+vANyubuqfZWTveU//DYVGsDG7RKL/vEw==}
@@ -1614,12 +1602,6 @@ snapshots:
   picomatch@4.0.7: {}
 
   queue-microtask@1.2.3: {}
-
-  react-icons@5.7.0(react@19.3.1):
-    dependencies:
-      react: 19.3.1
-
-  react@19.3.1: {}
 
   require-from-string@2.0.2: {}
 

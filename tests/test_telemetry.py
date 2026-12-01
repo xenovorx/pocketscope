@@ -61,7 +61,7 @@ def _hwmon(sys_root: Path, idx: int, name: str, device: Path, files: dict[str, s
 
 
 def build_nvidia_desktop(base: Path) -> tuple[Path, Path]:
-    """Mirror CachyGaming: coretemp, nct6798 with empty headers, 3x nvme, NVIDIA card, no battery."""
+    """Intel + NVIDIA desktop: coretemp, nct6798 with empty headers, 3x nvme, NVIDIA card, no battery."""
     proc = base / "proc"
     sysr = base / "sys"
     _w(proc / "stat", STAT_1)
@@ -380,7 +380,7 @@ class TestTelemetryOverWebSocket(unittest.IsolatedAsyncioTestCase):
             storage_paths=lambda: [(r.label, r.path) for r in fm.current_roots()],
         )
         self.hub = TelemetryHub(collector, interval=0.05)
-        self.server = PocketScopeServer(self.settings, ROOT / "pwa", file_manager=fm, telemetry=self.hub)
+        self.server = PocketScopeServer(self.settings, ROOT / "defaults" / "pwa", file_manager=fm, telemetry=self.hub)
         self.client = TestClient(TestServer(self.server.build_app()))
         await self.client.start_server()
         r = await self.client.get(f"/pair?t={self.settings.token}", allow_redirects=False)

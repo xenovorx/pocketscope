@@ -17,6 +17,13 @@ from pocketscope.auth import SettingsStore  # noqa: E402
 from pocketscope.server import PocketScopeServer  # noqa: E402
 
 
+def _pwa_dir() -> Path:
+    """Installed zips have ``pwa/`` at the plugin root (the Decky CLI copies
+    ``defaults/*`` there); a git checkout keeps it under ``defaults/pwa``."""
+    installed = _PLUGIN_DIR / "pwa"
+    return installed if installed.is_dir() else _PLUGIN_DIR / "defaults" / "pwa"
+
+
 class Plugin:
     """Decky v2 async plugin lifecycle and QAM RPC surface."""
 
@@ -32,7 +39,7 @@ class Plugin:
         self.settings = SettingsStore(settings_dir)
         self.server = PocketScopeServer(
             settings=self.settings,
-            pwa_dir=_PLUGIN_DIR / "pwa",
+            pwa_dir=_pwa_dir(),
             logger=decky.logger,
         )
         await self.server.start()

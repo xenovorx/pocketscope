@@ -381,7 +381,7 @@ class TestInputRoutes(unittest.IsolatedAsyncioTestCase):
         fm = FileManager(settings=self.settings, roots=[FileRoot(id="t", label="T", path=self.base / "root")])
         self.server = PocketScopeServer(
             self.settings,
-            ROOT / "pwa",
+            ROOT / "defaults" / "pwa",
             file_manager=fm,
             virtual_input=fast_input(self.fake, max_text=50),
             clipboard=ClipboardBridge(cef_url=str(self.cef_server.make_url("")), search_path=str(self.base)),

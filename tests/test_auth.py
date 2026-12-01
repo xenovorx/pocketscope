@@ -21,7 +21,7 @@ from pocketscope.server import SESSION_COOKIE, PocketScopeServer  # noqa: E402
 
 class TestNetAndSettings(unittest.TestCase):
     def test_classify_ipv4(self) -> None:
-        self.assertEqual(classify_ipv4("192.168.8.23"), "lan")
+        self.assertEqual(classify_ipv4("192.168.1.23"), "lan")
         self.assertEqual(classify_ipv4("10.0.0.5"), "lan")
         self.assertEqual(classify_ipv4("172.16.1.10"), "lan")
         self.assertEqual(classify_ipv4("100.64.0.1"), "tailscale")
@@ -63,7 +63,7 @@ class TestServerAuth(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.settings = SettingsStore(self._tmp.name)
-        self.server = PocketScopeServer(self.settings, ROOT / "pwa")
+        self.server = PocketScopeServer(self.settings, ROOT / "defaults" / "pwa")
         self.client = TestClient(TestServer(self.server.build_app()))
         await self.client.start_server()
 

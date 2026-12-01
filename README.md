@@ -1,23 +1,76 @@
 # PocketScope
 
-Open-source Decky Loader plugin and embedded LAN mobile PWA for Gamescope / SteamOS / CachyOS Handheld devices. Pair a phone over Wi-Fi via QR code in the Quick Access Menu to manage files, extract archives, monitor hardware telemetry with zero idle overhead, and send remote input without leaving Game Mode.
+A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin that turns your phone into a companion for a Game Mode console (Steam Deck, SteamOS, CachyOS Handheld and other Gamescope sessions). Scan a QR code in the Quick Access Menu and your phone's browser gets:
+
+- **Files**: browse the console, upload and download in both directions, make folders, rename, delete, and extract `.zip`, `.tar.*`, `.7z` and `.rar` archives.
+- **Monitor**: live CPU, GPU, VRAM, RAM, fans, drive temperatures, storage and battery. Sensors are only read while a phone has this tab open, so an unwatched console pays nothing.
+- **Input**: type text into Steam or a game, set the console clipboard (any language or emoji) and paste it, quick keys (Esc, arrows, Alt+Enter, F1–F12…), and a touch trackpad.
+
+Nothing to install on the phone: it is a web page served by the console over your Wi-Fi (or Tailscale).
+
+| Status | Files | Monitor | Input |
+|---|---|---|---|
+| ![Status tab](assets/screenshots/status.png) | ![Files tab](assets/screenshots/files.png) | ![Monitor tab](assets/screenshots/monitor.png) | ![Input tab](assets/screenshots/input.png) |
+
+*(Screenshots are rendered from demo data.)*
+
+## Install
+
+PocketScope is distributed as a release zip, not through the Decky Plugin Store.
+
+1. Download `pocketscope-vX.Y.Z.zip` from the [Releases](../../releases) page, or copy its URL.
+2. On the console: **Quick Access Menu → Decky → ⚙ (settings) → General → Developer mode** on.
+3. In the new **Developer** page: **Install Plugin from ZIP File** (pick the downloaded zip) or **Install Plugin from URL** (paste the release asset URL).
+4. Open PocketScope in the Quick Access Menu and scan the QR code with your phone.
+
+To update, install the newer zip the same way. To uninstall, use Decky's plugin list.
+
+## Pairing and security
+
+- The console listens on TCP **8795** (changeable in the panel) on all interfaces, so phones on the same network can connect. The panel lets you pick which address the QR code uses (LAN or Tailscale).
+- The QR code holds a random 256-bit pairing token. Opening it sets an `HttpOnly` session cookie and removes the token from the address bar. Every page, API call and WebSocket needs that cookie; state-changing requests and the WebSocket also need a same-origin `Origin`.
+- **Rotate token / Disconnect all** in the panel signs out every paired phone. An optional 4-digit PIN (rate-limited) lets a phone pair without the QR code.
+- It is plain HTTP. Use it on networks you trust, or over Tailscale.
+- The plugin runs as your normal user (`flags: []`), never as root, so uploaded and extracted files belong to you. File access is limited to your home folder and mounted drives (`/run/media/<user>`, `/mnt`); symlink and `..` escapes are blocked and archive members are checked before anything is extracted.
+
+## Requirements and distro notes
+
+- Decky Loader 3.x (plugin API v2). The backend uses only Python's standard library plus the `aiohttp` that Decky already ships.
+- **Firewall**: if your distro runs one (for example `firewalld`), allow TCP 8795 from your LAN, e.g. `sudo firewall-cmd --permanent --add-port=8795/tcp && sudo firewall-cmd --reload`.
+- **Archives**: `.zip` and `.tar.*` work everywhere. `.7z` needs `7z` or `bsdtar`, `.rar` needs `unrar` or `bsdtar`.
+- **Telemetry**: Intel (`coretemp`) and AMD (`k10temp`, `zenpower`) CPUs; AMD GPUs through sysfs (APUs such as the Steam Deck's included); NVIDIA through `nvidia-smi` when it is installed. A runtime-suspended NVIDIA GPU on a hybrid laptop is shown as asleep instead of being woken every second. A fan is flagged as stopped only after it has been seen spinning, so empty motherboard headers stay quiet.
+- **Input** uses `/dev/uinput`. Steam's udev rules normally give the logged-in user access; if not, the Input tab says so. **Type** sends US-keyboard key presses, so it expects a US layout; use **Paste** for anything else.
+- **Clipboard** is set through Steam's own Big Picture window (via the local Chromium debug port that Decky already uses), so it works in Game Mode without extra tools, and under Gamescope it reaches games too. `wl-copy`, `xclip` or `xsel` are used as fallbacks when installed.
+- Tested on CachyOS Handheld Edition (Intel + NVIDIA desktop). Steam Deck (SteamOS) testing is in progress.
 
 ## Development
 
-Requirements: Node.js + `pnpm`, and Python 3.12+ with `aiohttp` (for local unit tests; Decky Loader bundles Python + `aiohttp` at runtime).
+Needs Node.js, `pnpm` (Decky's builder uses pnpm 12) and Python 3.
 
-```bash
-pnpm install
-pnpm run typecheck
-pnpm run build
+```sh
+pnpm install --frozen-lockfile
+pnpm run typecheck && pnpm run build                 # -> dist/index.js
+python3 -m venv .venv && .venv/bin/pip install aiohttp
+.venv/bin/python -m unittest discover -s tests -v   # backend tests
+python3 scripts/package.py                           # -> out/pocketscope-v<version>.zip
+.venv/bin/python scripts/screenshots.py              # re-render the README screenshots (needs chromium)
 ```
 
-Run unit tests:
+| Path | What |
+|---|---|
+| `src/` | Quick Access Menu panel (React, `@decky/ui`) with the QR code |
+| `main.py` | Decky entry point (`_main`, `_unload`, the panel's RPC calls) |
+| `py_modules/pocketscope/` | Backend: `server.py` (aiohttp), `auth.py`, `files.py`, `archives.py`, `telemetry.py`, `uinput_hid.py`, `clipboard.py`, `net.py` |
+| `defaults/pwa/` | The phone web app (plain HTML/CSS/JS, no build step). Decky's packager copies `defaults/*` to the plugin root, so it ships as `pwa/` |
+| `tests/` | `unittest` suite with fixture `/proc` and `/sys` trees and a mocked `/dev/uinput` |
+| `scripts/` | Release zip builder and screenshot renderer |
 
-```bash
-python3 -m unittest discover -s tests -v
-```
+The release zip has the same layout as `decky plugin build`: `LICENSE`, `README.md`, `main.py`, `package.json`, `plugin.json`, `dist/`, `py_modules/` and the contents of `defaults/`.
+
+## How this was made
+
+PocketScope was written with substantial help from AI coding assistants (Google Gemini and Anthropic Claude), directed, reviewed and tested on real hardware by the maintainer. Bug reports and code reviews are welcome.
 
 ## License
 
-GNU General Public License v3.0 or later (`GPL-3.0-or-later`). See [LICENSE](LICENSE).
+GPL-3.0-or-later; see `LICENSE`. Third-party code in the frontend bundle is listed in `defaults/THIRD_PARTY_NOTICES.md` (shipped as `THIRD_PARTY_NOTICES.md` in the zip).
