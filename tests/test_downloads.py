@@ -277,6 +277,10 @@ class PureHelpersTest(unittest.TestCase):
         self.assertEqual(dl.safe_filename(""), "download")
         self.assertFalse(dl.safe_filename(".pocketscope-dl-x.part").startswith(".pocketscope-"))
 
+    def test_tls_context_has_cas(self) -> None:
+        self.assertIsNotNone(dl.ca_bundle())
+        self.assertGreater(len(dl.tls_context().get_ca_certs()) + dl.tls_context().cert_store_stats()["x509_ca"], 0)
+
     def test_game_detection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "12").mkdir()
@@ -504,7 +508,9 @@ class Aria2Test(_Base):
             self.assertNotIn(secret, " ".join(rec["argv"]))
             self.assertEqual(rec["conf"]["rpc-listen-all"], "false")
             self.assertEqual(rec["conf"]["rpc-allow-origin-all"], "false")
-            self.assertFalse((self.state / "aria2.conf").exists())  # secret no longer on disk
+            self.assertFalse((self.state / "aria2" / "aria2.conf").exists())  # secret no longer on disk
+            self.assertEqual(os.stat(self.state / "aria2").st_mode & 0o777, 0o700)
+            self.assertEqual(rec["conf"]["rpc-save-upload-metadata"], "false")
             add = next(c for c in rec["calls"] if c[0] == "aria2.addTorrent")
             self.assertEqual(add[-1]["seed-time"], "0")
             self.assertNotIn("select-file", add[-1])  # [1] of 1 file = all
@@ -546,7 +552,7 @@ class Aria2Test(_Base):
             calls = [c[0] for c in self.rec()["calls"]]
             self.assertIn("aria2.saveSession", calls)
             self.assertIn("SIGTERM", calls)
-            self.assertTrue((self.state / "aria2.session").read_text().strip())
+            self.assertTrue((self.state / "aria2" / "session").read_text().strip())
             self.assertEqual(self.jobs.get(job["id"])["status"], "interrupted")
             self.assertTrue((self.root / f".pocketscope-dl-{job['id']}").is_dir())  # kept for Resume
         finally:

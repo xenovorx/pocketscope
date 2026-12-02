@@ -29,6 +29,7 @@ import secrets
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import time
 import urllib.request
@@ -67,6 +68,34 @@ DOWNLOAD_KINDS = ("download", "torrent")
 RESUMABLE_STATUSES = ("paused", "interrupted", "error")
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_HASH_TORRENT_RE = re.compile(r"^[0-9a-f]{40}\.torrent$")
+# Distro CA bundles (Arch/SteamOS, Debian, Fedora, openSUSE). Decky's frozen
+# Python has no usable default CA path, so HTTPS needs one named explicitly.
+CA_BUNDLES = (
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/ssl/cert.pem",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+)
+
+
+def ca_bundle() -> str | None:
+    """System CA bundle, else the ``certifi`` one Decky ships with aiohttp."""
+    for path in CA_BUNDLES:
+        if os.path.isfile(path):
+            return path
+    try:
+        import certifi  # noqa: PLC0415 - optional
+
+        return certifi.where()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def tls_context() -> ssl.SSLContext:
+    bundle = ca_bundle()
+    ctx = ssl.create_default_context(cafile=bundle) if bundle else ssl.create_default_context()
+    return ctx
 _RAR_PART_RE = re.compile(r"\.part0*(\d+)\.rar$", re.I)
 
 
@@ -455,8 +484,11 @@ class Aria2Daemon:
         logger: logging.Logger,
         limit_kbps: Callable[[], int] = lambda: 0,
     ) -> None:
-        self.dir = Path(state_dir)
-        self.session = self.dir / "aria2.session"
+        # Private folder: the session lists torrents and magnets (tracker
+        # passkeys), the conf briefly holds the RPC secret.
+        self.base = Path(state_dir)
+        self.dir = self.base / "aria2"
+        self.session = self.dir / "session"
         self.conf = self.dir / "aria2.conf"
         self.pidfile = self.dir / "aria2.pid"
         self.logfile = self.dir / "aria2.log"
@@ -472,28 +504,32 @@ class Aria2Daemon:
         self.on_started: Callable[[], Any] | None = None
         self._cleanup_stale()
 
+    def _ensure_dir(self) -> None:
+        self.dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(self.dir, 0o700)
+
     def _cleanup_stale(self) -> None:
-        """Stop an aria2c left by an instance that was SIGKILLed."""
-        try:
-            pid = int(self.pidfile.read_text().strip() or 0)
-        except (OSError, ValueError):
-            pid = 0
-        if pid and _pid_matches(pid, "aria2c"):
+        """Stop an aria2c left by an instance that was SIGKILLed (also one
+        from 0.2.0-dev.2's first layout, whose files sat in the settings dir)."""
+        legacy = {name: self.base / name for name in ("aria2.pid", "aria2.session", "aria2.conf", "aria2.log")}
+        for pidfile, session in ((self.pidfile, self.session), (legacy["aria2.pid"], legacy["aria2.session"])):
             try:
-                cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+                pid = int(pidfile.read_text().strip() or 0)
+            except (OSError, ValueError):
+                pid = 0
+            if pid and _pid_matches(pid, "aria2c"):
+                try:
+                    cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+                except OSError:
+                    cmdline = b""
+                if str(session).encode() in cmdline:
+                    kill_process_group(pid, signal.SIGTERM)
+                    self.logger.info("Stopped a stale aria2c (pid %s)", pid)
+        for path in (self.pidfile, self.conf, *legacy.values()):
+            try:
+                path.unlink()  # the conf holds an old RPC secret
             except OSError:
-                cmdline = b""
-            if str(self.session).encode() in cmdline:
-                kill_process_group(pid, signal.SIGTERM)
-                self.logger.info("Stopped a stale aria2c (pid %s)", pid)
-        try:
-            self.pidfile.unlink()
-        except OSError:
-            pass
-        try:
-            self.conf.unlink()  # holds an old RPC secret
-        except OSError:
-            pass
+                pass
 
     @property
     def running(self) -> bool:
@@ -516,6 +552,7 @@ class Aria2Daemon:
             "bt-remove-unselected-file": "true",
             "bt-save-metadata": "false",
             "follow-torrent": "true",
+            "rpc-save-upload-metadata": "false",
             "auto-file-renaming": "false",
             "allow-overwrite": "false",
             "check-certificate": "true",
@@ -527,9 +564,12 @@ class Aria2Daemon:
             "disk-cache": "16M",
             "max-overall-download-limit": f"{max(0, int(self.limit_kbps()))}K",
         }
+        bundle = ca_bundle()
+        if bundle:
+            opts["ca-certificate"] = bundle
         if self.session.is_file() and self.session.stat().st_size > 0:
             opts["input-file"] = str(self.session)
-        self.dir.mkdir(parents=True, exist_ok=True)
+        self._ensure_dir()
         fd = os.open(self.conf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.writelines(f"{k}={v}\n" for k, v in opts.items())
@@ -1069,7 +1109,9 @@ class DownloadManager:
         return self.jobs.run_job(job["id"], self._make_runner(job["id"]))
 
     def _session(self) -> aiohttp.ClientSession:
-        connector = aiohttp.TCPConnector(resolver=GuardedResolver(self.blocked), limit=4, ttl_dns_cache=0)
+        connector = aiohttp.TCPConnector(
+            resolver=GuardedResolver(self.blocked), limit=4, ttl_dns_cache=0, ssl=tls_context()
+        )
         return aiohttp.ClientSession(
             connector=connector,
             timeout=aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=90),
@@ -1381,7 +1423,10 @@ class DownloadManager:
                               staging: Path, dest: Path, status: str) -> list[Path]:
         ctx.update(detail="Finishing…", percent=100)
         await asyncio.to_thread(verify_staging_tree, staging)
-        children = [c for c in sorted(staging.iterdir()) if not c.name.endswith(".aria2")]
+        # aria2's control files, and a copy of an uploaded .torrent named by its
+        # info hash (only if rpc-save-upload-metadata were on), are not payload.
+        children = [c for c in sorted(staging.iterdir())
+                    if not c.name.endswith(".aria2") and not (c.is_file() and _HASH_TORRENT_RE.match(c.name))]
         if not children:
             raise FileError(500, "Torrent finished but no files were found")
         seeding = status != "complete" and st.get("seeder") == "true"
