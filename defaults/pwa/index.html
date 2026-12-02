@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-  <meta name="theme-color" content="#0d1117">
+  <meta name="theme-color" content="#0B0C10">
   <title>PocketScope</title>
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
@@ -12,15 +12,15 @@
 <body>
   <header class="topbar">
     <div class="brand">
-      <img src="/icon.svg" alt="" width="24" height="24">
-      <div>
+      <img src="/icon.svg" alt="" width="34" height="34" class="brand-logo">
+      <div class="brand-text">
         <div class="title">PocketScope</div>
         <div id="host-label" class="subtitle">Connecting…</div>
       </div>
     </div>
     <div class="topbar-actions">
       <button id="jobs-pill" class="pill pill-jobs" type="button" aria-haspopup="dialog" hidden>Jobs</button>
-      <span id="conn-pill" class="pill pill-wait">Connecting</span>
+      <span id="conn-pill" class="pill pill-wait" role="status">Connecting</span>
       <button id="settings-btn" class="btn-ghost btn-icon" type="button" aria-label="Settings">
         <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M19.4 13a7.5 7.5 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.6 7.6 0 0 0-1.7-1L15 3.3h-4l-.4 2.6a7.6 7.6 0 0 0-1.7 1l-2.5-1-2 3.5L6.6 11a7.5 7.5 0 0 0 0 2l-2.1 1.6 2 3.5 2.5-1c.5.4 1.1.7 1.7 1l.4 2.6h4l.4-2.6c.6-.3 1.2-.6 1.7-1l2.5 1 2-3.5zM13 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z" transform="translate(-1 0)"/></svg>
       </button>
@@ -30,34 +30,112 @@
 
   <main class="main">
     <section id="tab-home" class="panel active">
-      <div class="card">
-        <div class="card-kicker">Connection</div>
-        <h1 id="status-message" class="card-title">Checking status…</h1>
-        <p id="status-meta" class="card-meta"></p>
-      </div>
-      <div class="card">
-        <div class="card-kicker">Capabilities</div>
-        <ul class="cap-list">
-          <li><strong>Files</strong> — two-way browse, upload, download &amp; extract, plus downloads from links, .torrent files &amp; magnets</li>
-          <li><strong>Monitor</strong> — live CPU, GPU, fans &amp; storage (idle when no one watches)</li>
-          <li><strong>Input</strong> — remote keyboard, clipboard &amp; trackpad</li>
-        </ul>
-      </div>
+      <article class="card hero-card">
+        <span id="status-badge" class="hero-badge hero-badge-wait">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+          <span id="status-message">Checking status…</span>
+        </span>
+
+        <div class="hero-metrics">
+          <div class="hero-metric">
+            <svg class="metric-icon sec" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="8" rx="2"/><rect x="2" y="13" width="20" height="8" rx="2"/><line x1="6" y1="7" x2="6.01" y2="7"/><line x1="6" y1="17" x2="6.01" y2="17"/></svg>
+            <span id="status-port" class="hero-metric-val">—</span>
+            <span class="hero-metric-lbl">Port</span>
+          </div>
+          <div class="hero-metric">
+            <svg class="metric-icon pri" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="6" y1="12" x2="10" y2="12"/><line x1="8" y1="10" x2="8" y2="14"/><line x1="15" y1="13" x2="15.01" y2="13"/><line x1="18" y1="11" x2="18.01" y2="11"/><rect x="2" y="6" width="20" height="12" rx="4"/></svg>
+            <span id="status-clients" class="hero-metric-val">—</span>
+            <span class="hero-metric-lbl">Clients</span>
+          </div>
+          <div class="hero-metric">
+            <svg class="metric-icon sec" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 20h.01"/><path d="M7 20v-4"/><path d="M12 20v-8"/><path d="M17 20V8"/><path d="M22 4v16"/></svg>
+            <span id="status-latency" class="hero-metric-val">—</span>
+            <span class="hero-metric-lbl">Latency</span>
+          </div>
+        </div>
+
+        <button id="status-power-btn" class="hero-squircle" type="button" aria-label="Refresh connection">
+          <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
+        </button>
+
+        <div class="hero-foot">
+          <h1 id="status-headline" class="hero-headline">Connecting…</h1>
+          <p id="status-meta" class="hero-meta"></p>
+        </div>
+      </article>
+
+      <section class="cap-section" aria-label="Capabilities">
+        <div class="cap-head">
+          <h2 class="cap-heading">Capabilities</h2>
+          <span class="cap-count">3 active</span>
+        </div>
+        <div class="card cap-card">
+          <button type="button" class="cap-row" data-jump-tab="files">
+            <span class="cap-icon pri" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+            </span>
+            <span class="cap-copy">
+              <span class="cap-title">Files</span>
+              <span class="cap-sub">Two-way browse, upload, download, extract &amp; URLs/torrents</span>
+            </span>
+            <svg class="cap-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+          </button>
+
+          <button type="button" class="cap-row" data-jump-tab="monitor">
+            <span class="cap-icon sec" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
+            </span>
+            <span class="cap-copy">
+              <span class="cap-title">Monitor</span>
+              <span class="cap-sub">Live CPU, GPU, fans &amp; storage (idle when no one watches)</span>
+            </span>
+            <svg class="cap-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+          </button>
+
+          <button type="button" class="cap-row" data-jump-tab="input">
+            <span class="cap-icon neu" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 11V6a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v0"/><path d="M14 10V4a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v2"/><path d="M10 10.5V6a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/></svg>
+            </span>
+            <span class="cap-copy">
+              <span class="cap-title">Input</span>
+              <span class="cap-sub">Remote keyboard, clipboard &amp; trackpad</span>
+            </span>
+            <svg class="cap-chev" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+          </button>
+        </div>
+      </section>
     </section>
 
     <section id="tab-files" class="panel" hidden>
       <div class="card fs-controls">
         <div class="fs-root-row">
-          <select id="fs-root" class="select" aria-label="Storage root"></select>
+          <div class="fs-root-wrap">
+            <svg class="fs-drive-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="22" y1="12" x2="2" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" y1="16" x2="6.01" y2="16"/><line x1="10" y1="16" x2="10.01" y2="16"/></svg>
+            <select id="fs-root" class="select" aria-label="Storage root"></select>
+            <svg class="fs-select-chev" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+          </div>
           <span id="fs-disk" class="fs-disk">—</span>
         </div>
+        <div id="fs-disk-meter" class="meter fs-disk-meter" hidden><div id="fs-disk-bar"></div></div>
         <div id="fs-breadcrumbs" class="breadcrumbs" aria-label="Breadcrumb"></div>
         <div class="fs-toolbar">
           <input id="fs-upload-input" type="file" multiple hidden>
-          <button id="fs-upload-btn" class="btn-primary" type="button">Upload</button>
-          <button id="fs-download-btn" class="btn-secondary" type="button">+ Download</button>
-          <button id="fs-mkdir-btn" class="btn-secondary" type="button">+ Folder</button>
-          <button id="fs-refresh-btn" class="btn-secondary" type="button">Refresh</button>
+          <button id="fs-upload-btn" class="btn-primary btn-with-icon" type="button">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+            <span>Upload</span>
+          </button>
+          <button id="fs-download-btn" class="btn-secondary btn-with-icon" type="button">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span>Download</span>
+          </button>
+          <button id="fs-mkdir-btn" class="btn-secondary btn-with-icon" type="button">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>
+            <span>Folder</span>
+          </button>
+          <button id="fs-refresh-btn" class="btn-secondary btn-with-icon" type="button">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            <span>Refresh</span>
+          </button>
         </div>
       </div>
 
@@ -99,8 +177,8 @@
 
     <section id="tab-monitor" class="panel" hidden>
       <div class="mon-head">
-        <span id="mon-pill" class="pill pill-wait">Paused</span>
         <span id="mon-updated" class="mon-updated">Sensors are read only while this tab is open.</span>
+        <span id="mon-pill" class="pill pill-wait">Paused</span>
       </div>
       <div id="mon-alerts" class="card error-banner mon-alerts" role="alert" hidden></div>
       <div id="mon-grid" class="mon-grid"></div>
@@ -111,7 +189,10 @@
 
       <div class="card in-card">
         <div class="mon-card-head">
-          <span class="card-kicker">Text</span>
+          <span class="mon-kicker-wrap">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M6 12h.01M10 12h.01M14 12h.01M18 12h.01M7 16h10"/></svg>
+            <span class="card-kicker">Text</span>
+          </span>
           <span id="in-status" class="mon-sub"></span>
         </div>
         <textarea id="in-text" class="input-text in-textarea" rows="3" maxlength="2000"
@@ -128,19 +209,28 @@
       </div>
 
       <div class="card in-card">
-        <div class="mon-card-head"><span class="card-kicker">Keys</span></div>
+        <div class="mon-card-head">
+          <span class="mon-kicker-wrap">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z"/></svg>
+            <span class="card-kicker">Shortcuts</span>
+          </span>
+          <button id="in-fkeys-toggle" class="btn-ghost in-fkeys-toggle" type="button">F1–F12 ▾</button>
+        </div>
         <div id="in-keys" class="key-grid"></div>
-        <button id="in-fkeys-toggle" class="btn-ghost in-fkeys-toggle" type="button">F1–F12 ▾</button>
         <div id="in-fkeys" class="key-grid fkeys" hidden></div>
       </div>
 
       <div class="card in-card">
         <div class="mon-card-head">
-          <span class="card-kicker">Trackpad</span>
+          <span class="mon-kicker-wrap">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3l7.07 16.97 2.51-7.39 7.39-2.51L3 3z"/><path d="M13 13l6 6"/></svg>
+            <span class="card-kicker">Trackpad</span>
+          </span>
           <label class="in-sens">Speed <input id="in-sens" type="range" min="0.5" max="4" step="0.25" value="1.5"></label>
         </div>
         <div id="in-pad" class="trackpad" aria-label="Trackpad: drag to move, tap to click, two-finger tap for right click, two-finger drag to scroll">
-          <span class="trackpad-hint">Drag to move · tap to click<br>2-finger tap: right click · 2-finger drag: scroll</span>
+          <svg class="trackpad-icon" viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="5 9 2 12 5 15"/><polyline points="9 5 12 2 15 5"/><polyline points="15 19 12 22 9 19"/><polyline points="19 9 22 12 19 15"/><line x1="2" y1="12" x2="22" y2="12"/><line x1="12" y1="2" x2="12" y2="22"/></svg>
+          <span class="trackpad-hint">Drag to move · tap to click<br><small>2-finger tap: right click · 2-finger drag: scroll</small></span>
         </div>
         <div class="mouse-buttons">
           <button class="btn-secondary" data-click="left" type="button">Left</button>
@@ -153,10 +243,22 @@
   </main>
 
   <nav class="tabbar" aria-label="Primary">
-    <button class="tab active" data-tab="home" type="button">Status</button>
-    <button class="tab" data-tab="files" type="button">Files</button>
-    <button class="tab" data-tab="monitor" type="button">Monitor</button>
-    <button class="tab" data-tab="input" type="button">Input</button>
+    <button class="tab active" data-tab="home" type="button">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="2"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49m11.31-2.82a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14"/></svg>
+      <span>Status</span>
+    </button>
+    <button class="tab" data-tab="files" type="button">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+      <span>Files</span>
+    </button>
+    <button class="tab" data-tab="monitor" type="button">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
+      <span>Monitor</span>
+    </button>
+    <button class="tab" data-tab="input" type="button">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 11V6a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v0"/><path d="M14 10V4a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v2"/><path d="M10 10.5V6a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/></svg>
+      <span>Input</span>
+    </button>
   </nav>
 
   <script src="/static/app.js" defer></script>

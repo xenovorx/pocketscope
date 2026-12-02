@@ -38,13 +38,13 @@ _LOGIN_HTML = """<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>PocketScope — Pair</title>
 <style>
-  body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:#0d1117; color:#e6edf3; display:grid; place-items:center; min-height:100vh; padding:20px; }
-  .card { width:100%; max-width:340px; background:#161b22; border:1px solid #30363d; border-radius:16px; padding:24px; box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:#0B0C10; color:#E6E6EE; display:grid; place-items:center; min-height:100vh; padding:20px; }
+  .card { width:100%; max-width:340px; background:#13141A; border:1px solid #2A2C38; border-radius:16px; padding:24px; box-sizing:border-box; }
   h1 { margin:0 0 8px; font-size:20px; }
-  p { margin:0 0 18px; color:#8b949e; font-size:14px; line-height:1.4; }
-  input { width:100%; box-sizing:border-box; font-size:24px; letter-spacing:8px; text-align:center; padding:12px; border-radius:10px; border:1px solid #30363d; background:#0d1117; color:#e6edf3; }
-  button { margin-top:14px; width:100%; padding:12px; border:0; border-radius:10px; background:#2f81f7; color:#fff; font-weight:600; font-size:15px; cursor:pointer; }
-  .err { margin-top:12px; color:#f85149; font-size:13px; min-height:18px; }
+  p { margin:0 0 18px; color:#9E9FB0; font-size:14px; line-height:1.4; }
+  input { width:100%; box-sizing:border-box; font-size:24px; letter-spacing:8px; text-align:center; padding:12px; border-radius:12px; border:1px solid #2A2C38; background:#07080B; color:#E6E6EE; }
+  button { margin-top:14px; width:100%; padding:12px; border:0; border-radius:999px; background:#6C63FF; color:#FFFFFF; font-weight:600; font-size:15px; cursor:pointer; }
+  .err { margin-top:12px; color:#FFB4AB; font-size:13px; min-height:18px; }
 </style>
 </head>
 <body>
@@ -84,10 +84,10 @@ _UNPAIRED_HTML = """<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>PocketScope — Pairing Required</title>
 <style>
-  body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:#0d1117; color:#e6edf3; display:grid; place-items:center; min-height:100vh; padding:24px; }
-  .card { max-width:360px; background:#161b22; border:1px solid #30363d; border-radius:16px; padding:24px; text-align:center; }
+  body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:#0B0C10; color:#E6E6EE; display:grid; place-items:center; min-height:100vh; padding:24px; }
+  .card { max-width:360px; background:#13141A; border:1px solid #2A2C38; border-radius:16px; padding:24px; text-align:center; }
   h1 { margin:0 0 10px; font-size:20px; }
-  p { margin:0; color:#8b949e; font-size:14px; line-height:1.5; }
+  p { margin:0; color:#9E9FB0; font-size:14px; line-height:1.5; }
 </style>
 </head>
 <body>

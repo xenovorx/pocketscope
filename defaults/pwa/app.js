@@ -1,7 +1,13 @@
 (() => {
   const hostLabel = document.getElementById("host-label");
   const connPill = document.getElementById("conn-pill");
+  const statusBadge = document.getElementById("status-badge");
   const statusMsg = document.getElementById("status-message");
+  const statusPort = document.getElementById("status-port");
+  const statusClients = document.getElementById("status-clients");
+  const statusLatency = document.getElementById("status-latency");
+  const statusHeadline = document.getElementById("status-headline");
+  const statusPowerBtn = document.getElementById("status-power-btn");
   const statusMeta = document.getElementById("status-meta");
   const logoutBtn = document.getElementById("logout-btn");
   const tabs = Array.from(document.querySelectorAll(".tab"));
@@ -12,6 +18,8 @@
   // Files tab elements
   const fsRootSelect = document.getElementById("fs-root");
   const fsDisk = document.getElementById("fs-disk");
+  const fsDiskMeter = document.getElementById("fs-disk-meter");
+  const fsDiskBar = document.getElementById("fs-disk-bar");
   const fsBreadcrumbs = document.getElementById("fs-breadcrumbs");
   const fsUploadInput = document.getElementById("fs-upload-input");
   const fsUploadBtn = document.getElementById("fs-upload-btn");
@@ -133,6 +141,11 @@
     addCrumb(rootLabel || "Root", "", parts.length === 0);
     let acc = "";
     parts.forEach((seg, idx) => {
+      const sep = document.createElement("span");
+      sep.className = "crumb-sep";
+      sep.setAttribute("aria-hidden", "true");
+      sep.textContent = "›";
+      fsBreadcrumbs.appendChild(sep);
       acc = acc ? `${acc}/${seg}` : seg;
       const target = acc;
       addCrumb(seg, target, idx === parts.length - 1);
@@ -197,7 +210,9 @@
       moreBtn.type = "button";
       moreBtn.className = "fs-more";
       moreBtn.setAttribute("aria-label", `Actions for ${entry.name}`);
-      moreBtn.textContent = "•••";
+      moreBtn.innerHTML =
+        '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">' +
+        '<circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>';
       moreBtn.addEventListener("click", () => openEntryActions(entry, rel));
 
       row.append(mainBtn, moreBtn);
@@ -1158,6 +1173,14 @@
       fsDisk.textContent = data.disk
         ? `${formatBytes(data.disk.free_bytes)} free`
         : "—";
+      if (data.disk && data.disk.total_bytes > 0) {
+        const usedPct = Math.max(0, Math.min(100, ((data.disk.total_bytes - data.disk.free_bytes) / data.disk.total_bytes) * 100));
+        fsDiskMeter.hidden = false;
+        fsDiskMeter.className = `meter fs-disk-meter ${usedPct >= 95 ? "err" : usedPct >= 85 ? "warn" : "sec"}`;
+        fsDiskBar.style.width = `${usedPct}%`;
+      } else {
+        fsDiskMeter.hidden = true;
+      }
       renderBreadcrumbs(activeRoot ? activeRoot.label : fsState.root, fsState.path);
       renderEntries(data.entries || []);
     } catch (err) {
@@ -1332,11 +1355,17 @@
     svg.setAttribute("viewBox", `0 0 ${HISTORY_LEN - 1} 100`);
     svg.setAttribute("preserveAspectRatio", "none");
     svg.setAttribute("aria-hidden", "true");
+    const base = document.createElementNS(SVG_NS, "line");
+    base.setAttribute("class", "base");
+    base.setAttribute("x1", "0");
+    base.setAttribute("y1", "86");
+    base.setAttribute("x2", String(HISTORY_LEN - 1));
+    base.setAttribute("y2", "86");
     const area = document.createElementNS(SVG_NS, "path");
     area.setAttribute("class", "area");
     const line = document.createElementNS(SVG_NS, "polyline");
     line.setAttribute("class", "line");
-    svg.append(area, line);
+    svg.append(base, area, line);
     return svg;
   }
 
@@ -1348,7 +1377,8 @@
       const y = 100 - Math.max(0, Math.min(1, v / max)) * 96 - 2;
       pts.push(`${(i + offset).toFixed(1)},${y.toFixed(1)}`);
     });
-    const [area, line] = svg.childNodes;
+    const area = svg.querySelector(".area");
+    const line = svg.querySelector(".line");
     line.setAttribute("points", pts.join(" "));
     if (pts.length > 1) {
       const first = pts[0].split(",")[0];
@@ -1359,9 +1389,10 @@
     }
   }
 
-  function meter(pct, invert) {
+  function meter(pct, invert, extraClass) {
     const wrap = el("div", "meter");
     if (invert) wrap.dataset.invert = "1";
+    if (extraClass) wrap.dataset.tone = extraClass;
     const fill = el("div");
     wrap.appendChild(fill);
     setMeter(wrap, pct);
@@ -1371,7 +1402,8 @@
   function meterLevel(wrap, p) {
     // Usage meters: high is bad. Battery meters (data-invert): low is bad.
     if (wrap.dataset.invert) return p <= 10 ? " err" : p <= 20 ? " warn" : " ok";
-    return p >= 95 ? " err" : p >= 85 ? " warn" : "";
+    const base = wrap.dataset.tone ? ` ${wrap.dataset.tone}` : "";
+    return p >= 95 ? " err" : p >= 85 ? " warn" : base;
   }
 
   function setMeter(wrap, pct) {
@@ -1386,36 +1418,99 @@
     return line;
   }
 
+  function kickerIconSvg(kind) {
+    if (kind === "gpu") {
+      return (
+        '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" ' +
+        'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+        '<rect x="2" y="6" width="20" height="12" rx="2"/><circle cx="9" cy="12" r="2.5"/><circle cx="16" cy="12" r="2.5"/></svg>'
+      );
+    }
+    if (kind === "mem") {
+      return (
+        '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" ' +
+        'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+        '<rect x="2" y="7" width="20" height="10" rx="2"/><path d="M6 17v2M10 17v2M14 17v2M18 17v2M7 11h2M11 11h2M15 11h2"/></svg>'
+      );
+    }
+    if (kind === "bat") {
+      return (
+        '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" ' +
+        'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+        '<rect x="2" y="7" width="18" height="10" rx="2"/><line x1="22" y1="11" x2="22" y2="13"/><path d="M10 9l-2 3h4l-2 3"/></svg>'
+      );
+    }
+    if (kind === "fans") {
+      return (
+        '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" ' +
+        'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+        '<path d="M10.827 16.379a6.082 6.082 0 0 1-8.618-7.002l5.412 1.45a6.082 6.082 0 0 1 7.002-8.618l-1.45 5.412a6.082 6.082 0 0 1 8.618 7.002l-5.412-1.45a6.082 6.082 0 0 1-7.002 8.618l1.45-5.412z"/><circle cx="12" cy="12" r="1"/></svg>'
+      );
+    }
+    if (kind === "drives") {
+      return (
+        '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" ' +
+        'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+        '<path d="M14 14.76V3.5a2.5 2.5 0 0 0-5 0v11.26a4.5 4.5 0 1 0 5 0z"/></svg>'
+      );
+    }
+    if (kind === "storage") {
+      return (
+        '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" ' +
+        'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+        '<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>'
+      );
+    }
+    return (
+      '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" ' +
+      'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+      '<rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/>' +
+      '<line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/>' +
+      '<line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/>' +
+      '<line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/>' +
+      '<line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg>'
+    );
+  }
+
   // A "gauge" card: kicker + subtitle, big value + temp chip, sparkline, extra slot.
   function gaugeCard(key, kicker, sparkClass) {
     let card = monState.cards.get(key);
     if (card) return card;
     const root = el("div", "card mon-card");
     const head = el("div", "mon-card-head");
+    const kickWrap = el("span", `mon-kicker-wrap${sparkClass ? ` ${sparkClass}` : ""}`);
+    kickWrap.innerHTML = kickerIconSvg(sparkClass);
     const kick = el("span", "card-kicker", kicker);
+    kickWrap.appendChild(kick);
     const sub = el("span", "mon-sub");
-    head.append(kick, sub);
+    head.append(kickWrap, sub);
     const big = el("div", "mon-big");
     const value = el("span", "mon-value");
     const chip = el("span", "temp-chip none", "— °C");
     big.append(value, chip);
+    const well = el("div", "spark-well");
     const spark = makeSpark(sparkClass);
+    well.appendChild(spark);
     const extra = el("div", "mon-rows");
-    root.append(head, big, spark, extra);
+    root.append(head, big, well, extra);
     card = { root, kick, sub, value, chip, spark, extra };
     monState.cards.set(key, card);
     return card;
   }
 
-  function listCard(key, kicker, wide) {
+  function listCard(key, kicker, wide, iconKind, divided) {
     let card = monState.cards.get(key);
     if (card) return card;
     const root = el("div", `card mon-card${wide ? " wide" : ""}`);
     const head = el("div", "mon-card-head");
+    const toneClass = iconKind === "bat" ? " sec" : iconKind === "drives" ? " warn" : "";
+    const kickWrap = el("span", `mon-kicker-wrap${toneClass}`);
+    kickWrap.innerHTML = kickerIconSvg(iconKind);
     const kick = el("span", "card-kicker", kicker);
+    kickWrap.appendChild(kick);
     const sub = el("span", "mon-sub");
-    head.append(kick, sub);
-    const rows = el("div", "mon-rows");
+    head.append(kickWrap, sub);
+    const rows = el("div", `mon-rows${divided ? " divided" : ""}`);
     root.append(head, rows);
     card = { root, kick, sub, rows };
     monState.cards.set(key, card);
@@ -1443,10 +1538,13 @@
     const cores = Array.isArray(cpu.cores) ? cpu.cores : [];
     let strip = card.extra.querySelector(".core-strip");
     if (!strip || strip.childElementCount !== cores.length) {
+      const wrap = el("div", "core-wrap");
+      const meta = el("div", "core-meta", `${cores.length} cores · per-core load`);
       strip = el("div", "core-strip");
       strip.setAttribute("aria-label", `${cores.length} cores`);
       for (let i = 0; i < cores.length; i += 1) strip.appendChild(el("span"));
-      card.extra.replaceChildren(strip);
+      wrap.append(meta, strip);
+      card.extra.replaceChildren(wrap);
     }
     cores.forEach((p, i) => {
       const bar = strip.children[i];
@@ -1483,11 +1581,11 @@
   }
 
   function renderMemory(mem) {
-    const card = listCard("mem", "Memory");
+    const card = listCard("mem", "Memory", false, "mem");
     const pct = mem.total ? (mem.used * 100) / mem.total : 0;
     card.sub.textContent = `${Math.round(pct)}% used`;
     const ram = el("div", "mon-row");
-    ram.append(rowLine("RAM", `${formatBytes(mem.used)} / ${formatBytes(mem.total)}`), meter(pct));
+    ram.append(rowLine("RAM", `${formatBytes(mem.used)} / ${formatBytes(mem.total)}`), meter(pct, false, "sec"));
     const rows = [ram];
     if (mem.swap_total > 0) {
       const swap = el("div", "mon-row");
@@ -1503,10 +1601,12 @@
 
   function renderFans(fans) {
     if (!fans.length) return [];
-    const card = listCard("fans", "Fans");
+    const card = listCard("fans", "Fans", false, "fans", true);
     const live = fans.filter((f) => f.connected || f.rpm > 0);
     const idle = fans.length - live.length;
-    card.sub.textContent = live.some((f) => f.stalled) ? "Stall detected" : `${live.length} spinning`;
+    const stalled = live.some((f) => f.stalled);
+    card.sub.className = stalled ? "mon-sub err" : "mon-sub ok";
+    card.sub.textContent = stalled ? "Stall detected" : `${live.length} spinning`;
     const rows = live.map((f) =>
       rowLine(`${f.label} · ${f.chip}`, f.stalled ? "0 RPM · stopped" : `${f.rpm} RPM`, f.stalled ? "err" : "")
     );
@@ -1517,7 +1617,7 @@
 
   function renderDrives(drives) {
     if (!drives.length) return [];
-    const card = listCard("drives", "Drive temps");
+    const card = listCard("drives", "Drive temps", false, "drives", true);
     card.sub.textContent = "";
     card.rows.replaceChildren(
       ...drives.map((d) => rowLine(d.label, fmtTemp(d.temp_c), tempClass(d.temp_c) === "err" ? "err" : ""))
@@ -1528,7 +1628,7 @@
   function renderBattery(batteries) {
     if (!batteries.length) return [];
     return batteries.map((b) => {
-      const card = listCard(`bat:${b.name}`, "Battery");
+      const card = listCard(`bat:${b.name}`, "Battery", false, "bat");
       card.sub.textContent = b.status || "";
       const r = el("div", "mon-row");
       const watts = Number.isFinite(b.power_w) ? ` · ${b.power_w.toFixed(1)} W` : "";
@@ -1540,7 +1640,7 @@
 
   function renderStorage(storage) {
     if (!storage.length) return [];
-    const card = listCard("storage", "Storage", true);
+    const card = listCard("storage", "Storage", true, "storage");
     card.sub.textContent = "";
     card.rows.replaceChildren(
       ...storage.map((s) => {
@@ -1567,7 +1667,7 @@
 
   function handleTelemetry(frame) {
     monState.lastFrameAt = Date.now();
-    setMonPill("ok", "Live");
+    setMonPill("ok", "1s polling");
     monUpdated.textContent = `Updated ${new Date(frame.ts * 1000).toLocaleTimeString()}`;
     renderAlerts(frame.alerts);
     const cards = [
@@ -1727,7 +1827,8 @@
   inPasteBtn.addEventListener("click", () => void sendClipboard(true));
 
   function keyButton(label, combo, danger) {
-    const btn = el("button", danger ? "danger" : "", label);
+    const nav = ["←", "↑", "↓", "→"].includes(label);
+    const btn = el("button", danger ? "danger" : nav ? "nav-key" : "", label);
     btn.type = "button";
     let armedTimer = null;
     btn.addEventListener("click", async () => {
@@ -1895,6 +1996,26 @@
     btn.addEventListener("click", () => selectTab(btn.dataset.tab));
   }
 
+  for (const btn of document.querySelectorAll("[data-jump-tab]")) {
+    btn.addEventListener("click", () => selectTab(btn.dataset.jumpTab));
+  }
+
+  let pingSentAt = 0;
+  function measureLatency() {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      pingSentAt = performance.now();
+      sendWs({ type: "ping" });
+    }
+  }
+
+  statusPowerBtn.addEventListener("click", () => {
+    statusPowerBtn.classList.add("pinging");
+    window.setTimeout(() => statusPowerBtn.classList.remove("pinging"), 250);
+    void loadStatus();
+    if (ws && ws.readyState === WebSocket.OPEN) measureLatency();
+    else connectWs();
+  });
+
   async function loadStatus() {
     try {
       const res = await fetch("/api/status", { cache: "no-store" });
@@ -1903,11 +2024,18 @@
         return;
       }
       const data = await res.json();
-      hostLabel.textContent = data.hostname || "Console";
+      const host = data.hostname || "Console";
+      hostLabel.textContent = host;
+      statusBadge.className = "hero-badge hero-badge-ok";
       statusMsg.textContent = data.message || "PocketScope ready";
-      statusMeta.textContent = `v${data.version || "0.1.0"} · port ${data.port} · ${data.clients} active client(s)`;
+      statusPort.textContent = String(data.port ?? "—");
+      statusClients.textContent = String(data.clients ?? "—");
+      statusHeadline.textContent = "Gamescope Connected";
+      statusMeta.textContent = `v${data.version || "0.1.0"} · ${host}`;
     } catch {
+      statusBadge.className = "hero-badge hero-badge-err";
       statusMsg.textContent = "Unable to reach console";
+      statusHeadline.textContent = "Console Unreachable";
       statusMeta.textContent = "Check LAN connection and try again.";
     }
   }
@@ -1919,15 +2047,23 @@
     ws.addEventListener("open", () => {
       reconnectMs = 1000;
       setPill("ok", "Live");
+      statusPowerBtn.classList.add("live");
       monState.subscribed = false;
       updateMonitorSubscription();
       void loadStatus();
       void loadJobs();
+      measureLatency();
     });
     ws.addEventListener("message", (ev) => {
       try {
         const msg = JSON.parse(ev.data);
-        if (msg.type === "hello" && msg.hostname) {
+        if (msg.type === "pong") {
+          if (pingSentAt > 0) {
+            const ms = Math.max(1, Math.round(performance.now() - pingSentAt));
+            statusLatency.textContent = `${ms} ms`;
+            pingSentAt = 0;
+          }
+        } else if (msg.type === "hello" && msg.hostname) {
           hostLabel.textContent = msg.hostname;
         } else if (msg.type === "job_update" && msg.job) {
           upsertJob(msg.job);
@@ -1941,18 +2077,24 @@
       }
     });
     ws.addEventListener("close", (ev) => {
+      statusPowerBtn.classList.remove("live");
       if (pad.holding) setHold(false); // the server releases held buttons on disconnect
       if (monState.subscribed) {
         monState.subscribed = false;
         setMonPill("wait", "Reconnecting");
       }
+      statusLatency.textContent = "—";
       if (ev.code === 4001) {
         setPill("err", "Unpaired");
+        statusBadge.className = "hero-badge hero-badge-err";
         statusMsg.textContent = "Session rotated";
+        statusHeadline.textContent = "Session Rotated";
         statusMeta.textContent = "Scan the new QR code in Decky Quick Access Menu.";
         return;
       }
       setPill("wait", "Reconnecting");
+      statusBadge.className = "hero-badge hero-badge-wait";
+      statusHeadline.textContent = "Reconnecting…";
       renderJobsPill(sortedJobs());
       const delay = reconnectMs;
       reconnectMs = Math.min(reconnectMs * 2, 10000);
