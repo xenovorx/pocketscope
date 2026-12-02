@@ -121,11 +121,22 @@ def status(gid):
         else:
             d["done"] = min(size - 1, d.get("done", 0) + size // 4)
     nm = d.get("name", name)
+    partial = os.environ.get("FAKE_ARIA2_PARTIAL") == "1"
     out = {"gid": gid, "status": d["status"], "totalLength": str(size), "completedLength": str(d.get("done", 0)),
            "downloadSpeed": "100", "connections": "3", "numSeeders": "1",
            "seeder": "true" if d.get("done", 0) >= size else "false",
            "files": [{"index": "1", "path": os.path.join(d["opts"]["dir"], nm), "selected": "true"}],
            "bittorrent": {"info": {"name": nm}}}
+    if partial:
+        # Real aria2 with --select-file: totalLength stays the whole torrent,
+        # completedLength counts only the selected file, status ends "complete".
+        out["totalLength"] = str(size * 4)
+        out["files"] = [
+            {"index": "1", "path": os.path.join(d["opts"]["dir"], nm), "selected": "true",
+             "length": str(size), "completedLength": str(d.get("done", 0))},
+            {"index": "2", "path": os.path.join(d["opts"]["dir"], "big.bin"), "selected": "false",
+             "length": str(size * 3), "completedLength": "0"},
+        ]
     if d.get("magnet"):
         out["bittorrent"] = {}
         out["files"] = [{"index": "1", "path": "[METADATA]abc", "selected": "true"}]
@@ -607,6 +618,29 @@ class Aria2Test(_Base):
         finally:
             os.environ.pop("FAKE_ARIA2_LINGER", None)
 
+    async def test_partial_selection_finishes_and_checks_selected_size(self) -> None:
+        os.environ["FAKE_ARIA2_PARTIAL"] = "1"
+        needed: list[int] = []
+        real_check = self.files.check_free_space
+
+        def spy(target_dir, needed_bytes=0):
+            needed.append(int(needed_bytes))
+            return real_check(target_dir, needed_bytes)
+
+        try:
+            with mock.patch.object(dl, "ARIA2_POLL", 0.05), mock.patch.object(self.files, "check_free_space", spy):
+                torrent = make_torrent("T", files=[{"path": ["payload.bin"], "length": 1000},
+                                                   {"path": ["big.bin"], "length": 3000}])
+                job = await self.mgr.start_torrent("home", "", torrent=torrent, select=[1])
+                final = await self.wait_job(job["id"])
+            self.assertEqual(final["status"], "done", final)
+            self.assertEqual(final["bytes_total"], 1000)
+            self.assertLessEqual(max(needed), 1000)  # never the whole 4000-byte torrent
+            add = next(c for c in self.rec()["calls"] if c[0] == "aria2.addTorrent")
+            self.assertEqual(add[-1]["select-file"], "1")
+        finally:
+            os.environ.pop("FAKE_ARIA2_PARTIAL", None)
+
     async def test_missing_aria2c(self) -> None:
         self.mgr._aria2_binary = None
         with mock.patch.object(self.mgr, "find_aria2c", return_value=None):
@@ -653,6 +687,9 @@ class ApiTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await resp.json())["settings"]["speed_limit_kbps"], 2048)
         self.assertEqual(self.server.downloads.limiter.limit_bps, 2048 * 1024)
         for bad in ({"token": "x"}, {"speed_limit_kbps": -1}, {"allow_seeding": "yes"}):
+            resp = await self.client.post("/api/settings", data='{"speed_limit_kbps": Infinity}',
+                                          headers={**self.origin, "Content-Type": "application/json"})
+            self.assertEqual(resp.status, 400)
             resp = await self.client.post("/api/settings", json=bad, headers=self.origin)
             self.assertEqual(resp.status, 400, bad)
         resp = await self.client.post("/api/settings", json={"speed_limit_kbps": 1},

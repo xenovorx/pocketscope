@@ -413,10 +413,18 @@
     return new Date(ts * 1000).toLocaleDateString();
   }
 
+  // "Clear finished" must never throw away a download that can still be
+  // resumed (paused, or interrupted/failed with its partial data kept).
+  function clearable(job) {
+    return !ACTIVE.has(job.status) && job.status !== "paused" && !(job.meta && job.meta.resumable);
+  }
+
   function sortedJobs() {
     return Array.from(jobsState.jobs.values()).sort((a, b) => {
-      const aa = ACTIVE.has(a.status) ? 0 : 1;
-      const bb = ACTIVE.has(b.status) ? 0 : 1;
+      // Same order as the console: active, paused, finished.
+      const group = (j) => (ACTIVE.has(j.status) ? 0 : j.status === "paused" ? 1 : 2);
+      const aa = group(a);
+      const bb = group(b);
       return aa - bb || (b.created_at || 0) - (a.created_at || 0);
     });
   }
@@ -606,7 +614,10 @@
           closeJobs();
           fsState.loaded = true;
           selectTab("files");
-          void loadDir(job.root, job.status === "done" ? job.target : parentPath(job.path));
+          // Extract jobs: path = the archive (open its folder). Downloads:
+          // path/target are the destination folder already.
+          const folder = job.kind === "extract" && job.status !== "done" ? parentPath(job.path) : job.target;
+          void loadDir(job.root, folder);
         })
       );
     }
@@ -663,7 +674,7 @@
     if (jobsState.open) for (const job of jobs) if (!ACTIVE.has(job.status)) jobsState.seen.add(job.id);
     renderJobsPill(jobs);
     if (!jobsState.open) return;
-    jobsClear.hidden = !jobs.some((j) => !ACTIVE.has(j.status));
+    jobsClear.hidden = !jobs.some(clearable);
     if (!jobs.length) {
       jobsState.cards.clear();
       const empty = document.createElement("div");
@@ -717,7 +728,7 @@
     if (ev.target === jobsBackdrop) closeJobs();
   });
   jobsClear.addEventListener("click", async () => {
-    const finished = sortedJobs().filter((j) => !ACTIVE.has(j.status));
+    const finished = sortedJobs().filter(clearable);
     for (const job of finished) {
       try {
         await apiJson(`/api/jobs/${encodeURIComponent(job.id)}`, { method: "DELETE" });

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -123,7 +124,7 @@ class SettingsStore:
                     raise ValueError(f"{key} must be true or false")
                 clean[key] = val
             else:
-                if isinstance(val, bool) or not isinstance(val, (int, float)) or val != val:
+                if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
                     raise ValueError(f"{key} must be a number")
                 num = int(val)
                 if not lo <= num <= hi:

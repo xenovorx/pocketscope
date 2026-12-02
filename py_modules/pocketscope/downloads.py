@@ -237,6 +237,18 @@ def parse_selection(select: Any, files: list[dict[str, Any]]) -> list[int]:
     return [] if len(chosen) == len(valid) else chosen
 
 
+def selected_progress(st: dict[str, Any]) -> tuple[int, int]:
+    """(total, done) bytes of the *selected* files. With ``--select-file``
+    aria2's ``totalLength`` is still the whole torrent, while only the chosen
+    files are fetched, so it would never reach 100 %."""
+    files = st.get("files") or []
+    chosen = [f for f in files if f.get("selected") == "true" and "length" in f]
+    if chosen:
+        return (sum(int(f.get("length") or 0) for f in chosen),
+                sum(int(f.get("completedLength") or 0) for f in chosen))
+    return int(st.get("totalLength") or 0), int(st.get("completedLength") or 0)
+
+
 def magnet_name(magnet: str) -> str:
     m = re.search(r"[?&]dn=([^&]+)", magnet)
     if m:
@@ -1337,6 +1349,17 @@ class DownloadManager:
             st = await self.aria2.call("aria2.tellStatus", gid, ["status", "followedBy"])
         except Aria2Error:
             st = None
+        follow = (st or {}).get("followedBy") or []
+        if follow:
+            # A magnet paused/stopped right after its metadata arrived: the
+            # real download is the child gid.
+            gid = str(follow[0])
+            job["_gid"] = gid
+            self.jobs.save_soon()
+            try:
+                st = await self.aria2.call("aria2.tellStatus", gid, ["status"])
+            except Aria2Error:
+                st = None
         if st is None:
             await self._aria2_add(job, staging)
         elif st.get("status") == "paused":
@@ -1365,8 +1388,7 @@ class DownloadManager:
                     ctx.log("Metadata received")
                     continue
                 status = st.get("status")
-                total = int(st.get("totalLength") or 0)
-                done = int(st.get("completedLength") or 0)
+                total, done = selected_progress(st)
                 metadata = not (st.get("bittorrent") or {}).get("info")
                 if status == "error":
                     raise FileError(502, f"Torrent failed: {st.get('errorMessage') or 'aria2c error'}")
@@ -1385,7 +1407,7 @@ class DownloadManager:
                         percent=(done * 100 // total) if total else 0,
                         detail=f"{seeds} seeds · {peers} peers",
                     )
-                    if total and done >= total and (status == "complete" or st.get("seeder") == "true"):
+                    if status == "complete" or (total and done >= total and st.get("seeder") == "true"):
                         return await self._torrent_finish(ctx, job, gid, st, staging, dest, status)
                 polls += 1
                 if polls % 10 == 0:
