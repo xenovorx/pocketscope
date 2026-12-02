@@ -162,8 +162,10 @@
         ? "fs-badge dir"
         : entry.is_archive
           ? "fs-badge arc"
-          : "fs-badge";
-      badge.textContent = entry.is_dir ? "DIR" : entry.is_archive ? "ARC" : "FILE";
+          : entry.is_torrent
+            ? "fs-badge tor"
+            : "fs-badge";
+      badge.textContent = entry.is_dir ? "DIR" : entry.is_archive ? "ARC" : entry.is_torrent ? "TOR" : "FILE";
 
       const info = document.createElement("div");
       info.className = "fs-info";
@@ -216,6 +218,17 @@
           location.assign(`/api/fs/download?${qs.toString()}`);
         });
         body.appendChild(dlBtn);
+      }
+
+      if (entry.is_torrent) {
+        const torBtn = document.createElement("button");
+        torBtn.type = "button";
+        torBtn.className = "btn-secondary";
+        torBtn.textContent = "Download torrent";
+        torBtn.addEventListener("click", () => {
+          openDownloadSheet({ mode: "torrent", consoleTorrent: { root: fsState.root, path: rel, name: entry.name } });
+        });
+        body.appendChild(torBtn);
       }
 
       if (entry.is_archive) {
@@ -361,7 +374,9 @@
     error: "Failed",
     cancelled: "Cancelled",
     interrupted: "Interrupted",
+    paused: "Paused",
   };
+  const RESUMABLE = new Set(["paused", "interrupted", "error"]);
 
   function formatSpeed(bps) {
     return bps > 0 ? `${formatBytes(bps)}/s` : "";
@@ -493,13 +508,17 @@
       if (eta) bits.push(eta);
     } else {
       if (job.status === "done" && job.detail) bits.push(job.detail);
+      if (RESUMABLE.has(job.status) && (job.meta || {}).resumable && job.bytes_done) {
+        bits.push(job.bytes_total ? `${formatBytes(job.bytes_done)} / ${formatBytes(job.bytes_total)}` : formatBytes(job.bytes_done));
+      }
       bits.push(formatAgo(job.finished_at || job.updated_at));
     }
     return bits.filter(Boolean).join(" · ");
   }
 
   function cardKey(job) {
-    return `${job.status}|${jobsState.logs.has(job.id) ? 1 : 0}`;
+    const m = job.meta || {};
+    return `${job.status}|${jobsState.logs.has(job.id) ? 1 : 0}|${m.pausable ? 1 : 0}${m.resumable ? 1 : 0}`;
   }
 
   function renderJobCard(job) {
@@ -529,10 +548,10 @@
       card.appendChild(track);
     }
 
-    const meta = document.createElement("div");
-    meta.className = "job-meta";
-    meta.textContent = jobMetaText(job);
-    card.appendChild(meta);
+    const metaEl = document.createElement("div");
+    metaEl.className = "job-meta";
+    metaEl.textContent = jobMetaText(job);
+    card.appendChild(metaEl);
 
     if (job.error && !active && job.status !== "cancelled") {
       const err = document.createElement("div");
@@ -543,18 +562,28 @@
 
     const actions = document.createElement("div");
     actions.className = "job-actions";
+    const meta = job.meta || {};
+    const jobAction = (label, cls, url) =>
+      jobButton(label, cls, async (ev) => {
+        const btn = ev.currentTarget; // gone after the await
+        btn.disabled = true;
+        try {
+          const data = await apiJson(url, { method: "POST" });
+          if (data.job) upsertJob(data.job);
+        } catch (err) {
+          btn.disabled = false;
+          showJobsToast(err.message);
+        }
+      });
+    const jid = encodeURIComponent(job.id);
+    if (active && meta.pausable) {
+      actions.appendChild(jobAction("Pause", "btn-secondary", `/api/downloads/${jid}/pause`));
+    }
+    if (!active && meta.resumable && RESUMABLE.has(job.status)) {
+      actions.appendChild(jobAction("Resume", "btn-primary", `/api/downloads/${jid}/resume`));
+    }
     if (active) {
-      actions.appendChild(
-        jobButton("Cancel", "btn-danger", async (ev) => {
-          ev.currentTarget.disabled = true;
-          try {
-            const data = await apiJson(`/api/jobs/${encodeURIComponent(job.id)}/cancel`, { method: "POST" });
-            if (data.job) upsertJob(data.job);
-          } catch (err) {
-            showJobsToast(err.message);
-          }
-        })
-      );
+      actions.appendChild(jobAction("Cancel", "btn-danger", `/api/jobs/${jid}/cancel`));
     }
     if (job.root) {
       actions.appendChild(
@@ -596,7 +625,7 @@
       if (!pre.textContent) pre.textContent = "Loading…";
       card.appendChild(pre);
     }
-    return { el: card, key: cardKey(job), fill, meta };
+    return { el: card, key: cardKey(job), fill, meta: metaEl };
   }
 
   function parentPath(rel) {
@@ -615,15 +644,16 @@
 
   function renderJobs() {
     const jobs = sortedJobs();
+    // Mark finished jobs seen first, so an open drawer clears the red pill now.
+    if (jobsState.open) for (const job of jobs) if (!ACTIVE.has(job.status)) jobsState.seen.add(job.id);
     renderJobsPill(jobs);
     if (!jobsState.open) return;
-    for (const job of jobs) if (!ACTIVE.has(job.status)) jobsState.seen.add(job.id);
     jobsClear.hidden = !jobs.some((j) => !ACTIVE.has(j.status));
     if (!jobs.length) {
       jobsState.cards.clear();
       const empty = document.createElement("div");
       empty.className = "fs-empty";
-      empty.textContent = "No jobs yet. Extracting an archive shows up here.";
+      empty.textContent = "No jobs yet. Extractions and downloads show up here.";
       jobsList.replaceChildren(empty);
       return;
     }
@@ -688,6 +718,428 @@
     if (document.visibilityState === "visible") void loadJobs();
     else updateJobsPoll(0);
   });
+
+  // ---------------------------------------------------------------------
+  // Downloads (link / .torrent / magnet) and Settings sheets
+  // ---------------------------------------------------------------------
+  const fsDownloadBtn = document.getElementById("fs-download-btn");
+  const settingsBtn = document.getElementById("settings-btn");
+  const canPaste = Boolean(window.isSecureContext && navigator.clipboard && navigator.clipboard.readText);
+
+  function button(label, cls, onClick) {
+    const b = el("button", cls, label);
+    b.type = "button";
+    if (onClick) b.addEventListener("click", onClick);
+    return b;
+  }
+
+  function textInput(placeholder, type = "text") {
+    const i = el("input", "input-text");
+    i.type = type;
+    i.placeholder = placeholder;
+    i.autocapitalize = "off";
+    i.autocomplete = "off";
+    i.spellcheck = false;
+    return i;
+  }
+
+  function labelled(text, control) {
+    const wrap = el("div", "dl-field");
+    wrap.append(el("span", "dl-label", text), control);
+    return wrap;
+  }
+
+  function checkRow(text, checked) {
+    const lab = el("label", "in-check");
+    const box = el("input");
+    box.type = "checkbox";
+    box.checked = Boolean(checked);
+    lab.append(box, document.createTextNode(` ${text}`));
+    return { lab, box };
+  }
+
+  function rootLabel(rootId) {
+    const r = fsState.roots.find((x) => x.id === rootId);
+    return r ? r.label : rootId || "Root";
+  }
+
+  function folderPicker(dest, onChange) {
+    // Browse folders; the folder shown is the destination.
+    const wrap = el("div", "dl-picker");
+    const head = el("div", "dl-picker-head");
+    const rootSel = el("select", "select");
+    for (const r of fsState.roots) {
+      const opt = el("option", "", r.label);
+      opt.value = r.id;
+      opt.selected = r.id === dest.root;
+      rootSel.appendChild(opt);
+    }
+    const up = button("↑ Up", "btn-ghost");
+    head.append(rootSel, up);
+    const list = el("div", "dl-picker-list");
+    wrap.append(head, list);
+
+    async function show() {
+      list.replaceChildren(el("div", "fs-meta", "Loading…"));
+      try {
+        const qs = new URLSearchParams({ root: dest.root, path: dest.path });
+        const data = await apiJson(`/api/fs/list?${qs.toString()}`);
+        dest.free = data.disk ? data.disk.free_bytes : null;
+        const dirs = (data.entries || []).filter((e) => e.is_dir);
+        list.replaceChildren();
+        if (!dirs.length) list.appendChild(el("div", "fs-meta", "No subfolders."));
+        for (const d of dirs) {
+          list.appendChild(
+            button(`📁 ${d.name}`, "dl-folder", () => {
+              dest.path = joinRelPath(dest.path, d.name);
+              onChange();
+              void show();
+            })
+          );
+        }
+      } catch (err) {
+        list.replaceChildren(el("div", "job-error", err.message));
+      }
+      up.disabled = !dest.path;
+    }
+    rootSel.addEventListener("change", () => {
+      dest.root = rootSel.value;
+      dest.path = "";
+      onChange();
+      void show();
+    });
+    up.addEventListener("click", () => {
+      dest.path = parentPath(dest.path);
+      onChange();
+      void show();
+    });
+    return { el: wrap, show };
+  }
+
+  function openDownloadSheet(opts = {}) {
+    const dest = { root: fsState.root, path: fsState.path, free: null };
+    let mode = opts.mode || "url";
+    let torrentFile = null; // a .torrent picked on the phone
+    let inspected = null;
+    const consoleTorrent = opts.consoleTorrent || null;
+
+    openSheet(consoleTorrent ? `Download ${consoleTorrent.name}` : "Download", (body) => {
+      const seg = el("div", "seg");
+      const segBtns = new Map();
+      if (!consoleTorrent) {
+        for (const [key, label] of [["url", "Link"], ["torrent", ".torrent"], ["magnet", "Magnet"]]) {
+          const b = button(label, "seg-btn", () => setMode(key));
+          segBtns.set(key, b);
+          seg.appendChild(b);
+        }
+      }
+
+      // Link
+      const urlInput = textInput("https://…", "url");
+      urlInput.inputMode = "url";
+      const urlRow = el("div", "dl-row");
+      urlRow.appendChild(urlInput);
+      const nameInput = textInput("Keep the server's name");
+      const urlBox = el("div", "dl-box");
+      urlBox.append(labelled("Link", urlRow), labelled("Save as (optional)", nameInput));
+
+      // Magnet
+      const magInput = el("textarea", "input-text in-textarea");
+      magInput.rows = 3;
+      magInput.placeholder = "magnet:?xt=urn:btih:…";
+      magInput.spellcheck = false;
+      magInput.autocapitalize = "off";
+      const magRow = el("div", "dl-row");
+      magRow.appendChild(magInput);
+      const magBox = el("div", "dl-box");
+      magBox.append(
+        labelled("Magnet link", magRow),
+        el("p", "in-hint", "Its file list arrives from peers: every file is downloaded, and paths and free space are checked then.")
+      );
+
+      if (canPaste) {
+        for (const [row, inputEl] of [[urlRow, urlInput], [magRow, magInput]]) {
+          row.appendChild(
+            button("Paste", "btn-secondary", async () => {
+              try {
+                inputEl.value = (await navigator.clipboard.readText()).trim();
+              } catch {
+                // Permission refused: long-press paste still works
+              }
+            })
+          );
+        }
+      }
+
+      // .torrent
+      const torBox = el("div", "dl-box");
+      const torInput = el("input");
+      torInput.type = "file";
+      torInput.accept = ".torrent,application/x-bittorrent";
+      torInput.hidden = true;
+      const torPick = button("Choose .torrent file…", "btn-secondary", () => torInput.click());
+      const torInfo = el("div", "fs-meta");
+      const torFiles = el("div", "dl-files");
+      torBox.append(torInput, torPick, torInfo, torFiles);
+      if (consoleTorrent) torPick.hidden = true;
+
+      // Destination
+      const destText = el("span", "dl-dest-text");
+      const destChange = button("Change", "btn-ghost");
+      const destRow = el("div", "dl-dest");
+      destRow.append(destText, destChange);
+      const picker = folderPicker(dest, () => {
+        renderDest();
+        if (inspected) void runInspect();
+      });
+      picker.el.hidden = true;
+      destChange.addEventListener("click", () => {
+        picker.el.hidden = !picker.el.hidden;
+        destChange.textContent = picker.el.hidden ? "Change" : "Done";
+        if (!picker.el.hidden) void picker.show();
+      });
+      function renderDest() {
+        destText.textContent = `${rootLabel(dest.root)}${dest.path ? ` / ${dest.path}` : ""}`;
+      }
+      renderDest();
+
+      // Options
+      const exSel = el("select", "select");
+      for (const [v, t] of [["", "Don't extract"], ["folder", "Extract archives into a folder"], ["here", "Extract archives here"]]) {
+        const o = el("option", "", t);
+        o.value = v;
+        exSel.appendChild(o);
+      }
+      const del = checkRow("Delete the archive after it extracted", false);
+      del.box.disabled = true;
+      exSel.addEventListener("change", () => {
+        del.box.disabled = !exSel.value;
+        if (!exSel.value) del.box.checked = false;
+      });
+
+      const err = el("div", "job-error");
+      err.hidden = true;
+      const startBtn = button("Start download", "btn-primary");
+
+      body.append(seg, urlBox, torBox, magBox, labelled("Save to", destRow), picker.el,
+        labelled("After download", exSel), del.lab, err, startBtn);
+
+      function showErr(msg) {
+        err.textContent = msg || "";
+        err.hidden = !msg;
+      }
+
+      function setMode(next) {
+        mode = next;
+        for (const [k, b] of segBtns) b.classList.toggle("active", k === mode);
+        urlBox.hidden = mode !== "url";
+        torBox.hidden = mode !== "torrent";
+        magBox.hidden = mode !== "magnet";
+        showErr("");
+        updateStart();
+      }
+
+      function selected() {
+        if (!inspected) return [];
+        return Array.from(torFiles.querySelectorAll("input[type=checkbox][data-index]"))
+          .filter((b) => b.checked)
+          .map((b) => Number(b.dataset.index));
+      }
+
+      function updateStart() {
+        if (mode !== "torrent") {
+          startBtn.disabled = false;
+          return;
+        }
+        if (!inspected) {
+          startBtn.disabled = true;
+          return;
+        }
+        const chosen = new Set(selected());
+        const size = inspected.files.filter((f) => chosen.has(f.index)).reduce((a, f) => a + f.size, 0);
+        const free = inspected.free_bytes - (inspected.headroom_bytes || 0);
+        torInfo.textContent = `${inspected.name} · ${chosen.size}/${inspected.files.length} files · ${formatBytes(size)} of ${formatBytes(inspected.total_size)} · ${formatBytes(inspected.free_bytes)} free`;
+        torInfo.classList.toggle("dl-warn", size > free);
+        startBtn.disabled = chosen.size === 0 || size > free || !inspected.aria2c;
+        if (!inspected.aria2c) showErr("aria2c isn't installed on the console, so torrents can't run yet.");
+      }
+
+      function renderFiles() {
+        torFiles.replaceChildren();
+        if (!inspected) return;
+        if (inspected.files.length > 1) {
+          const all = checkRow("All files", true);
+          all.box.addEventListener("change", () => {
+            for (const b of torFiles.querySelectorAll("input[data-index]")) b.checked = all.box.checked;
+            updateStart();
+          });
+          torFiles.appendChild(all.lab);
+        }
+        for (const f of inspected.files) {
+          const row = checkRow(`${f.path} (${formatBytes(f.size)})`, true);
+          row.box.dataset.index = String(f.index);
+          row.box.hidden = inspected.files.length === 1;
+          row.lab.classList.add("dl-file");
+          row.box.addEventListener("change", updateStart);
+          torFiles.appendChild(row.lab);
+        }
+        updateStart();
+      }
+
+      async function runInspect() {
+        showErr("");
+        torInfo.textContent = "Reading torrent…";
+        try {
+          let data;
+          if (consoleTorrent) {
+            data = await apiJson("/api/downloads/torrent/inspect", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ src_root: consoleTorrent.root, src_path: consoleTorrent.path, root: dest.root, path: dest.path }),
+            });
+          } else {
+            const form = new FormData();
+            form.append("torrent", torrentFile, torrentFile.name);
+            form.append("options", JSON.stringify({ root: dest.root, path: dest.path }));
+            data = await apiJson("/api/downloads/torrent/inspect", { method: "POST", body: form });
+          }
+          const keep = inspected ? new Set(selected()) : null;
+          inspected = data;
+          renderFiles();
+          if (keep) {
+            for (const b of torFiles.querySelectorAll("input[data-index]")) b.checked = keep.has(Number(b.dataset.index));
+            updateStart();
+          }
+        } catch (e) {
+          inspected = null;
+          torInfo.textContent = "";
+          torFiles.replaceChildren();
+          showErr(e.message);
+          updateStart();
+        }
+      }
+
+      torInput.addEventListener("change", () => {
+        torrentFile = torInput.files && torInput.files[0];
+        inspected = null;
+        if (torrentFile) void runInspect();
+      });
+
+      startBtn.addEventListener("click", async () => {
+        showErr("");
+        const common = { root: dest.root, path: dest.path, auto_extract: exSel.value, delete_archive: del.box.checked };
+        let req;
+        if (mode === "url") {
+          const url = urlInput.value.trim();
+          if (!url) return showErr("Paste a link first.");
+          req = ["/api/downloads/url", { ...common, url, filename: nameInput.value.trim() }];
+        } else if (mode === "magnet") {
+          const magnet = magInput.value.trim();
+          if (!magnet) return showErr("Paste a magnet link first.");
+          req = ["/api/downloads/torrent", { ...common, magnet }];
+        } else {
+          if (!inspected) return showErr("Choose a .torrent file first.");
+          const sel = selected();
+          const options = { ...common, select: sel.length === inspected.files.length ? [] : sel };
+          if (consoleTorrent) {
+            req = ["/api/downloads/torrent", { ...options, src_root: consoleTorrent.root, src_path: consoleTorrent.path }];
+          } else {
+            const form = new FormData();
+            form.append("torrent", torrentFile, torrentFile.name);
+            form.append("options", JSON.stringify(options));
+            req = ["/api/downloads/torrent", null, form];
+          }
+        }
+        startBtn.disabled = true;
+        try {
+          const [url, json, form] = req;
+          const data = await apiJson(url, form
+            ? { method: "POST", body: form }
+            : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(json) });
+          closeSheet();
+          jobsState.watched.add(data.job.id);
+          upsertJob(data.job);
+          openJobs();
+        } catch (e) {
+          startBtn.disabled = false;
+          showErr(e.message);
+        }
+      });
+
+      setMode(mode);
+      if (consoleTorrent) void runInspect();
+      else if (mode === "url") urlInput.focus();
+    });
+  }
+
+  function openSettingsSheet() {
+    openSheet("Settings", (body) => {
+      const status = el("p", "card-meta", "Loading…");
+      body.appendChild(status);
+      void (async () => {
+        let data;
+        try {
+          data = await apiJson("/api/settings");
+        } catch (e) {
+          status.textContent = e.message;
+          return;
+        }
+        const st = data.settings || {};
+        const dlInfo = data.downloads || {};
+        status.textContent = [
+          dlInfo.aria2c ? "aria2c found: torrents and magnets work" : "aria2c not installed: torrents and magnets won't run",
+          dlInfo.gaming ? `game running, downloads capped at ${dlInfo.limit_kbps} KB/s` : "",
+        ].filter(Boolean).join(" · ");
+        const inhibit = checkRow("Keep the console awake while a job runs", st.inhibit_sleep);
+        const seed = checkRow("Seed torrents after downloading (until ratio 1.0 or 2 h)", st.allow_seeding);
+        const speed = textInput("0 = unlimited", "number");
+        speed.min = "0";
+        speed.value = String(st.speed_limit_kbps || 0);
+        const throttle = checkRow("Slow downloads down while a game runs", st.throttle_while_gaming);
+        const cap = textInput("KB/s", "number");
+        cap.min = "64";
+        cap.value = String(st.throttle_limit_kbps || 5120);
+        cap.disabled = !throttle.box.checked;
+        throttle.box.addEventListener("change", () => (cap.disabled = !throttle.box.checked));
+        const msg = el("div", "fs-meta");
+        const save = button("Save", "btn-primary", async () => {
+          save.disabled = true;
+          msg.textContent = "";
+          try {
+            await apiJson("/api/settings", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                inhibit_sleep: inhibit.box.checked,
+                allow_seeding: seed.box.checked,
+                speed_limit_kbps: Number(speed.value) || 0,
+                throttle_while_gaming: throttle.box.checked,
+                throttle_limit_kbps: Number(cap.value) || 5120,
+              }),
+            });
+            msg.textContent = "Saved.";
+          } catch (e) {
+            msg.textContent = e.message;
+          }
+          save.disabled = false;
+        });
+        body.append(
+          el("div", "card-kicker", "Jobs"),
+          inhibit.lab,
+          el("div", "card-kicker", "Downloads"),
+          labelled("Speed limit (KB/s, 0 = unlimited)", speed),
+          throttle.lab,
+          labelled("Limit while a game runs (KB/s)", cap),
+          seed.lab,
+          save,
+          msg
+        );
+      })();
+    });
+  }
+
+  fsDownloadBtn.addEventListener("click", () => openDownloadSheet());
+  settingsBtn.addEventListener("click", openSettingsSheet);
 
   async function loadDir(rootId, relPath) {
     showFsError("");

@@ -279,6 +279,8 @@ class FileManager:
         try:
             with os.scandir(target) as it:
                 for entry in it:
+                    if entry.name.startswith(".pocketscope-"):
+                        continue  # PocketScope's own staging / partial downloads
                     try:
                         st = entry.stat(follow_symlinks=False)
                         is_link = entry.is_symlink()
@@ -305,6 +307,7 @@ class FileManager:
                             "is_dir": is_dir,
                             "is_symlink": is_link,
                             "is_archive": (not is_dir) and is_archive_name(entry.name),
+                            "is_torrent": (not is_dir) and entry.name.lower().endswith(".torrent"),
                             "size": size,
                             "mtime": mtime,
                         }

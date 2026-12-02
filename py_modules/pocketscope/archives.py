@@ -515,6 +515,7 @@ async def _extract_external(
     dest_parent: Path,
     ctx: JobContext,
 ) -> None:
+    ctx.update(detail="Inspecting archive…")
     tool, cmd, total_files, total_size = await asyncio.to_thread(
         _external_command, kind, archive_path, staging
     )
@@ -531,9 +532,16 @@ async def _extract_external(
 
 
 def _current_umask() -> int:
-    mask = os.umask(0o022)
-    os.umask(mask)
-    return mask
+    """The process umask, read without changing it (``os.umask`` is
+    process-wide, and this runs in a worker thread)."""
+    try:
+        with open("/proc/self/status", encoding="ascii", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("Umask:"):
+                    return int(line.split()[1], 8)
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0o022
 
 
 def _place(staging: Path, dest_parent: Path, mode: str, archive_name: str) -> Path:

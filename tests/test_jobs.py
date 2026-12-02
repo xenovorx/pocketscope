@@ -557,5 +557,23 @@ class TestDetachedExtraction(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.get("/api/jobs/nope/log")).status, 404)
 
 
+
+class InhibitorUnloadRaceTest(unittest.IsolatedAsyncioTestCase):
+    async def test_release_during_start_check_kills_the_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pidfile = Path(tmp) / "inhibit.pid"
+            inh = IdleInhibitor(command=["sleep", "30"], pidfile=pidfile)
+            inh.update(1)
+            await _wait_for(lambda: inh._proc is not None, timeout=2.0)
+            proc = inh._proc
+            self.assertTrue(pidfile.exists())  # recorded before the 0.5 s check ends
+            inh.release_now()  # unload inside the 0.5 s window
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+            await inh.wait_idle()
+            self.assertFalse(inh.active)
+            self.assertFalse(pidfile.exists())
+            self.assertEqual(inh.error, "")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -73,7 +73,8 @@ def build(root: Path, out_dir: Path) -> Path:
                     info.external_attr = (0o40755 << 16) | 0x10
                     zf.writestr(info, b"")
             info = zipfile.ZipInfo(f"{folder}/{rel}", FIXED_TIME)
-            info.external_attr = 0o100644 << 16
+            # bin/ holds executables (the static aria2c): keep them runnable.
+            info.external_attr = (0o100755 if rel.startswith("bin/") else 0o100644) << 16
             info.compress_type = zipfile.ZIP_DEFLATED
             zf.writestr(info, files[rel].read_bytes())
     return zip_path

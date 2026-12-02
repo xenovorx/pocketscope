@@ -42,6 +42,10 @@ class SettingsStore:
             "selected_ip": "",
             "roots": [],
             "inhibit_sleep": True,
+            "allow_seeding": False,
+            "speed_limit_kbps": 0,
+            "throttle_while_gaming": True,
+            "throttle_limit_kbps": 5120,
         }
 
     def load(self) -> dict[str, Any]:
@@ -93,6 +97,42 @@ class SettingsStore:
             except OSError:
                 pass
             raise
+
+    # Settings the PWA may read and change (never the token, keys or PIN hash).
+    USER_SETTINGS: dict[str, tuple[type, int, int]] = {
+        "inhibit_sleep": (bool, 0, 0),
+        "allow_seeding": (bool, 0, 0),
+        "speed_limit_kbps": (int, 0, 10_000_000),
+        "throttle_while_gaming": (bool, 0, 0),
+        "throttle_limit_kbps": (int, 64, 10_000_000),
+    }
+
+    def user_settings(self) -> dict[str, Any]:
+        return {key: self.data.get(key, self._defaults()[key]) for key in self.USER_SETTINGS}
+
+    def update_user_settings(self, changes: dict[str, Any]) -> dict[str, Any]:
+        """Validate and save a partial update of the user settings."""
+        clean: dict[str, Any] = {}
+        for key, val in changes.items():
+            spec = self.USER_SETTINGS.get(key)
+            if spec is None:
+                raise ValueError(f"Unknown setting: {key}")
+            kind, lo, hi = spec
+            if kind is bool:
+                if not isinstance(val, bool):
+                    raise ValueError(f"{key} must be true or false")
+                clean[key] = val
+            else:
+                if isinstance(val, bool) or not isinstance(val, (int, float)) or val != val:
+                    raise ValueError(f"{key} must be a number")
+                num = int(val)
+                if not lo <= num <= hi:
+                    raise ValueError(f"{key} must be between {lo} and {hi}")
+                clean[key] = num
+        if clean:
+            self.data.update(clean)
+            self.save()
+        return self.user_settings()
 
     @property
     def port(self) -> int:

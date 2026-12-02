@@ -16,6 +16,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import tempfile
@@ -28,6 +29,9 @@ from typing import Any, Awaitable, Callable
 
 ACTIVE_STATUSES = frozenset({"queued", "running"})
 FINISHED_STATUSES = frozenset({"done", "error", "cancelled", "interrupted"})
+# Paused jobs are neither active (no idle lock) nor finished (never pruned).
+PAUSED = "paused"
+IDLE_STATUSES = FINISHED_STATUSES | {PAUSED}
 
 KEEP_FINISHED = 30
 LOG_CAP_BYTES = 256 * 1024
@@ -59,9 +63,32 @@ _PUBLIC_FIELDS = (
 
 Listener = Callable[[dict[str, Any]], Awaitable[None]]
 
+# URLs in titles, logs and errors lose their query string, fragment and
+# user:password@ part (signed links, tracker passkeys, tokens).
+_URL_RE = re.compile(r"\b((?:https?|ftp|udp|wss?)://)(?:[^\s/@]*@)?([^\s?#]*)(?:[?#][^\s]*)?", re.I)
+_MAGNET_RE = re.compile(r"magnet:\?[^\s]*", re.I)
+_BTIH_RE = re.compile(r"xt=urn:btih:([A-Za-z0-9]+)", re.I)
+
+
+def redact_text(text: str) -> str:
+    """Strip query strings/credentials from URLs and trackers from magnets."""
+    if not text or ("://" not in text and "magnet:" not in text.lower()):
+        return text
+
+    def magnet(m: re.Match[str]) -> str:
+        h = _BTIH_RE.search(m.group(0))
+        return f"magnet:?xt=urn:btih:{h.group(1)}" if h else "magnet:?…"
+
+    def url(m: re.Match[str]) -> str:
+        tail = m.group(0)[len(m.group(1)) :]
+        hidden = "?…" if ("?" in tail or "#" in tail) else ""
+        return f"{m.group(1)}{m.group(2)}{hidden}"
+
+    return _URL_RE.sub(url, _MAGNET_RE.sub(magnet, text))
+
 
 class JobCancelled(Exception):
-    """Raised inside a job runner when the job was cancelled."""
+    """Raised inside a job runner when the job was cancelled (or paused)."""
 
 
 def _pid_matches(pid: int, proc_name: str) -> bool:
@@ -99,11 +126,18 @@ class JobContext:
         self.job_id = job_id
         self.loop = loop
         self.cancel_event = threading.Event()
+        self.pause_requested = False
         self._last_progress = 0.0
 
     @property
     def cancelled(self) -> bool:
         return self.cancel_event.is_set()
+
+    @property
+    def stopping_for_good(self) -> bool:
+        """Cancelled by the user (not paused, not stopped by an unload): the
+        runner may throw away partial data."""
+        return self.cancel_event.is_set() and not self.pause_requested and not self.manager.shutting_down
 
     def check_cancel(self) -> None:
         if self.cancel_event.is_set():
@@ -273,19 +307,27 @@ class IdleInhibitor:
             self.logger.warning(self.error)
             self._want = False
             return False
+        # Record it before the first await: an unload during the 0.5 s check
+        # below must still find (and kill) this process.
+        self._proc = proc
+        if self.pidfile is not None:
+            try:
+                self.pidfile.parent.mkdir(parents=True, exist_ok=True)
+                self.pidfile.write_text(f"{proc.pid}\n")
+            except OSError:
+                pass
         try:
             await asyncio.wait_for(proc.wait(), timeout=0.5)
         except asyncio.TimeoutError:
-            self._proc = proc
             self.error = ""
-            if self.pidfile is not None:
-                try:
-                    self.pidfile.parent.mkdir(parents=True, exist_ok=True)
-                    self.pidfile.write_text(f"{proc.pid}\n")
-                except OSError:
-                    pass
             self.logger.info("Idle inhibit held (systemd-inhibit pid %s)", proc.pid)
             return True
+        # Exited early: refused by logind, or killed by release_now().
+        if self._proc is proc:
+            self._proc = None
+        self._clear_pidfile()
+        if not self._want:
+            return False
         err = b""
         if proc.stderr is not None:
             try:
@@ -334,6 +376,7 @@ class JobManager:
         logger: logging.Logger | None = None,
         inhibitor: IdleInhibitor | None = None,
         resumers: dict[str, Callable[[dict[str, Any]], bool]] | None = None,
+        removers: dict[str, Callable[[dict[str, Any]], None]] | None = None,
     ) -> None:
         self.dir = Path(state_dir)
         self.path = self.dir / "jobs.json"
@@ -341,6 +384,9 @@ class JobManager:
         self.logger = logger or logging.getLogger("pocketscope")
         self.inhibitor = inhibitor
         self._resumers = dict(resumers or {})
+        # kind -> fn(job): throw away a job's leftovers (partial downloads)
+        # when it is removed or pruned. Kinds can also be added later.
+        self.removers: dict[str, Callable[[dict[str, Any]], None]] = dict(removers or {})
         self._jobs: dict[str, dict[str, Any]] = {}
         self._runtime: dict[str, _Runtime] = {}
         self._listeners: list[Listener] = []
@@ -424,7 +470,17 @@ class JobManager:
         )
         for old in finished[KEEP_FINISHED:]:
             self._jobs.pop(old["id"], None)
+            self._run_remover(old)
             self._delete_log(old["id"])
+
+    def _run_remover(self, job: dict[str, Any]) -> None:
+        remover = self.removers.get(str(job.get("kind")))
+        if remover is None:
+            return
+        try:
+            remover(job)
+        except Exception as exc:  # noqa: BLE001 - cleanup must not break removal
+            self.logger.warning("Cleanup of job %s failed: %s", job.get("id"), exc)
 
     def _save_now(self) -> None:
         if self._save_handle is not None:
@@ -458,6 +514,13 @@ class JobManager:
     def _log_path(self, job_id: str) -> Path:
         return self.log_dir / f"{job_id}.log"
 
+    def _ensure_log_dir(self) -> None:
+        """``job-logs/`` is private (0700): logs name files and download hosts."""
+        self.log_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not getattr(self, "_log_dir_checked", False):
+            os.chmod(self.log_dir, 0o700)
+            self._log_dir_checked = True
+
     def _delete_log(self, job_id: str) -> None:
         self._log_buf.pop(job_id, None)
         try:
@@ -468,7 +531,7 @@ class JobManager:
     def log(self, job_id: str, line: str) -> None:
         if job_id not in self._jobs:
             return
-        line = line.rstrip("\r\n")
+        line = redact_text(line.rstrip("\r\n"))
         if len(line) > 2000:
             line = line[:2000] + "…"
         stamp = time.strftime("%H:%M:%S")
@@ -481,8 +544,9 @@ class JobManager:
             return
         path = self._log_path(job_id)
         try:
-            self.log_dir.mkdir(parents=True, exist_ok=True)
-            with open(path, "a", encoding="utf-8") as fh:
+            self._ensure_log_dir()
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as fh:
                 fh.write("".join(lines))
             if path.stat().st_size > LOG_CAP_BYTES:
                 self._trim_log(path)
@@ -498,7 +562,8 @@ class JobManager:
         if nl != -1:
             tail = tail[nl + 1 :]
         tmp = path.with_suffix(".log.tmp")
-        with open(tmp, "wb") as fh:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as fh:
             fh.write(b"[earlier output trimmed]\n" + tail)
         os.replace(tmp, path)
 
@@ -567,7 +632,9 @@ class JobManager:
 
     def list(self) -> list[dict[str, Any]]:
         def key(j: dict[str, Any]) -> tuple[int, float]:
-            return (0 if j.get("status") in ACTIVE_STATUSES else 1, -(j.get("created_at") or 0))
+            st = j.get("status")
+            group = 0 if st in ACTIVE_STATUSES else 1 if st == PAUSED else 2
+            return (group, -(j.get("created_at") or 0))
 
         return [self.public(j) for j in sorted(self._jobs.values(), key=key)]
 
@@ -577,6 +644,20 @@ class JobManager:
     @property
     def active_count(self) -> int:
         return sum(1 for j in self._jobs.values() if j.get("status") in ACTIVE_STATUSES)
+
+    @property
+    def shutting_down(self) -> bool:
+        return self._shutting_down
+
+    def raw(self, job_id: str) -> dict[str, Any] | None:
+        """The stored job including private ``_`` fields (for job owners)."""
+        return self._jobs.get(job_id)
+
+    def raw_jobs(self) -> list[dict[str, Any]]:
+        return list(self._jobs.values())
+
+    def save_soon(self) -> None:
+        self._save_soon()
 
     def create(
         self,
@@ -594,7 +675,7 @@ class JobManager:
         job: dict[str, Any] = {
             "id": job_id,
             "kind": kind,
-            "title": title,
+            "title": redact_text(title),
             "status": status,
             "percent": 0,
             "detail": "",
@@ -621,9 +702,13 @@ class JobManager:
         job = self._jobs.get(job_id)
         if job is None:
             return
-        if job.get("status") in FINISHED_STATUSES and "status" not in fields:
+        if job.get("status") in IDLE_STATUSES and "status" not in fields:
             return  # late progress from a worker thread after the job ended
         old_status = job.get("status")
+        if isinstance(fields.get("error"), str):
+            fields["error"] = redact_text(fields["error"])
+        if isinstance(fields.get("title"), str):
+            fields["title"] = redact_text(fields["title"])
         meta = fields.pop("meta", None)
         if isinstance(meta, dict):
             job["meta"].update(meta)
@@ -638,6 +723,10 @@ class JobManager:
             job["percent"] = max(0, min(100, int(job["percent"])))
         status_changed = job.get("status") != old_status
         if status_changed:
+            if job["status"] in IDLE_STATUSES:
+                job["speed_bps"] = 0
+                job["eta_s"] = None
+                self._speed.pop(job_id, None)
             if job["status"] in FINISHED_STATUSES:
                 job["finished_at"] = now
                 job["speed_bps"] = 0
@@ -712,7 +801,30 @@ class JobManager:
         attribute (``FileError``) → ``error`` with that text.
         """
         job = self.create(kind, title, **create_kwargs)
-        job_id = job["id"]
+        return self.run_job(job["id"], runner)
+
+    def resume(
+        self,
+        job_id: str,
+        runner: Callable[[JobContext], Awaitable[dict[str, Any] | None]],
+        detail: str = "Resuming…",
+    ) -> dict[str, Any]:
+        """Run a paused/stopped job again under the same id (downloads)."""
+        job = self._jobs.get(job_id)
+        if job is None:
+            raise KeyError(job_id)
+        if job_id in self._runtime or job.get("status") in ACTIVE_STATUSES:
+            raise ValueError("Job is already running")
+        job["finished_at"] = None
+        self.update(job_id, status="running", error="", detail=detail)
+        return self.run_job(job_id, runner)
+
+    def run_job(
+        self,
+        job_id: str,
+        runner: Callable[[JobContext], Awaitable[dict[str, Any] | None]],
+    ) -> dict[str, Any]:
+        job = self._jobs[job_id]
         loop = asyncio.get_running_loop()
         ctx = JobContext(self, job_id, loop)
         rt = _Runtime(ctx)
@@ -726,14 +838,14 @@ class JobManager:
                     raise JobCancelled()
                 final = {"status": "done", "percent": 100, "error": "", **(res or {})}
             except JobCancelled:
-                final = self._cancel_fields()
+                final = self._cancel_fields(ctx)
             except asyncio.CancelledError:
-                final = self._cancel_fields()
+                final = self._cancel_fields(ctx)
                 self.update(job_id, **final)
                 raise
             except Exception as exc:  # noqa: BLE001 - every failure must end the job
                 if ctx.cancelled:
-                    final = self._cancel_fields()
+                    final = self._cancel_fields(ctx)
                 else:
                     msg = getattr(exc, "message", None) or str(exc) or exc.__class__.__name__
                     final = {"status": "error", "error": str(msg)}
@@ -747,10 +859,23 @@ class JobManager:
         rt.task = loop.create_task(wrapper())
         return self.get(job_id) or job
 
-    def _cancel_fields(self) -> dict[str, Any]:
+    def _cancel_fields(self, ctx: JobContext | None = None) -> dict[str, Any]:
         if self._shutting_down:
             return {"status": "interrupted", "error": "PocketScope stopped while this job was running"}
+        if ctx is not None and ctx.pause_requested:
+            return {"status": PAUSED, "error": "", "detail": "Paused"}
         return {"status": "cancelled", "error": "Cancelled"}
+
+    def pause(self, job_id: str) -> bool:
+        """Ask a running job to stop and keep its partial data (the runner
+        must support it: downloads do, extractions don't)."""
+        rt = self._runtime.get(job_id)
+        if rt is None:
+            return False
+        rt.ctx.pause_requested = True
+        rt.ctx.cancel_event.set()
+        self.update(job_id, detail="Pausing…")
+        return True
 
     def cancel(self, job_id: str) -> bool:
         """Request cancellation; kills the job's process group (TERM, then KILL)."""
@@ -770,9 +895,10 @@ class JobManager:
         job = self._jobs.get(job_id)
         if job is None:
             return False
-        if job.get("status") in ACTIVE_STATUSES:
+        if job.get("status") in ACTIVE_STATUSES or job_id in self._runtime:
             raise ValueError("Job is still running")
         self._jobs.pop(job_id, None)
+        self._run_remover(job)
         self._delete_log(job_id)
         self._last_push.pop(job_id, None)
         self._save_now()

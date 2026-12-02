@@ -38,5 +38,22 @@ class TestReleaseZip(unittest.TestCase):
             self.assertFalse(path.endswith(".pyc"), path)
 
 
+class TestBinPermissions(unittest.TestCase):
+    def test_bin_files_are_executable_in_zip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "src"
+            for rel in ("main.py", "LICENSE", "dist/index.js", "defaults/pwa/index.html", "defaults/pwa/app.js",
+                        "bin/aria2c"):
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_text("x")
+            (root / "plugin.json").write_text('{"name": "PocketScope"}')
+            (root / "package.json").write_text('{"version": "9.9.9"}')
+            zip_path = package.build(root, Path(tmp) / "out")
+            with zipfile.ZipFile(zip_path) as zf:
+                modes = {i.filename: (i.external_attr >> 16) & 0o777 for i in zf.infolist()}
+        self.assertEqual(modes["PocketScope/bin/aria2c"], 0o755)
+        self.assertEqual(modes["PocketScope/main.py"], 0o644)
+
+
 if __name__ == "__main__":
     unittest.main()

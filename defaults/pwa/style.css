@@ -305,6 +305,7 @@ body {
 
 .fs-badge.dir { color: #58a6ff; border-color: rgba(47, 129, 247, 0.4); }
 .fs-badge.arc { color: #e3b341; border-color: rgba(210, 153, 34, 0.4); }
+.fs-badge.tor { color: #d2a8ff; border-color: rgba(163, 113, 247, 0.45); }
 
 .fs-info {
   min-width: 0;
@@ -359,6 +360,9 @@ body {
 .sheet {
   width: 100%;
   max-width: 460px;
+  max-height: 88vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 16px;
@@ -743,6 +747,7 @@ body {
 }
 .job-chip-running, .job-chip-queued { color: #79c0ff; border-color: rgba(47, 129, 247, 0.5); }
 .job-chip-done { color: #7ee787; border-color: rgba(63, 185, 80, 0.45); }
+.job-chip-paused { color: #e3b341; border-color: rgba(210, 153, 34, 0.45); }
 .job-chip-error, .job-chip-interrupted { color: #ff7b72; border-color: rgba(248, 81, 73, 0.45); }
 .job-meta { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; word-break: break-word; }
 .job-error { color: #ff7b72; font-size: 12px; word-break: break-word; }
@@ -761,3 +766,27 @@ body {
   word-break: break-all;
   color: #c9d1d9;
 }
+
+/* Download + Settings sheets */
+.btn-icon { display: inline-grid; place-items: center; padding: 6px 8px; }
+.seg { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 3px; }
+.seg:empty { display: none; }
+.seg-btn { border: 0; background: transparent; color: var(--muted); padding: 8px; border-radius: 8px; font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
+.seg-btn.active { background: var(--surface-2); color: var(--text); }
+.dl-box { display: flex; flex-direction: column; gap: 10px; }
+.dl-box[hidden] { display: none; }
+.dl-field { display: flex; flex-direction: column; gap: 6px; }
+.dl-label { font-size: 12px; color: var(--muted); font-weight: 600; }
+.dl-row { display: flex; gap: 8px; align-items: flex-start; }
+.dl-row .input-text { flex: 1; min-width: 0; }
+.dl-dest { display: flex; gap: 8px; align-items: center; justify-content: space-between; border: 1px solid var(--border); border-radius: 10px; padding: 6px 6px 6px 12px; background: var(--bg); }
+.dl-dest-text { font-size: 13px; word-break: break-word; }
+.dl-picker { display: flex; flex-direction: column; gap: 8px; border: 1px solid var(--border); border-radius: 10px; padding: 8px; }
+.dl-picker[hidden] { display: none; }
+.dl-picker-head { display: flex; gap: 8px; }
+.dl-picker-list { display: flex; flex-direction: column; max-height: 30vh; overflow-y: auto; }
+.dl-folder { text-align: left; background: transparent; border: 0; border-bottom: 1px solid var(--border); color: var(--text); padding: 10px 6px; font: inherit; font-size: 13px; cursor: pointer; }
+.dl-folder:last-child { border-bottom: 0; }
+.dl-files { display: flex; flex-direction: column; gap: 6px; max-height: 34vh; overflow-y: auto; }
+.dl-file { word-break: break-all; align-items: flex-start; }
+.dl-warn { color: #ff7b72; }

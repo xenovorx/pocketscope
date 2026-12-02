@@ -42,6 +42,7 @@ class Plugin:
             settings=self.settings,
             pwa_dir=_pwa_dir(),
             logger=decky.logger,
+            plugin_dir=_PLUGIN_DIR,
         )
         await self.server.start()
 
@@ -51,9 +52,10 @@ class Plugin:
         decky.logger.info("Unloading PocketScope")
         # Synchronous first: Decky 3.3.1 may never resume this coroutine after
         # its first real await (its plugin socket loop spins once the loader
-        # closes it), so the idle lock, extractor processes and jobs.json are
-        # dealt with before awaiting anything.
-        self.server.jobs.shutdown_now()
+        # closes it). So aria2c gets a bounded (~2 s) SIGTERM/save-session
+        # stop, then the idle lock, extractor processes and jobs.json are
+        # dealt with, all before awaiting anything.
+        self.server.shutdown_now()
         try:
             # Decky SIGKILLs a plugin still alive 5 s after the stop request.
             await asyncio.wait_for(self.server.stop(), timeout=4.0)

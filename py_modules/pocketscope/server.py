@@ -17,6 +17,7 @@ from aiohttp import WSMsgType, web
 from . import __version__
 from .archives import ArchiveJobManager
 from .clipboard import ClipboardBridge, ClipboardError
+from .downloads import MAX_TORRENT_BYTES, DownloadManager
 from .auth import PinRateLimiter, SessionSigner, SettingsStore, is_same_origin
 from .files import FileError, FileManager
 from .jobs import IdleInhibitor, JobManager
@@ -112,6 +113,8 @@ class PocketScopeServer:
         virtual_input: VirtualInput | None = None,
         clipboard: ClipboardBridge | None = None,
         jobs: JobManager | None = None,
+        downloads: DownloadManager | None = None,
+        plugin_dir: Path | None = None,
     ) -> None:
         self.settings = settings
         self.pwa_dir = Path(pwa_dir)
@@ -129,6 +132,9 @@ class PocketScopeServer:
         )
         self.jobs.add_listener(self._push_job)
         self.archives = ArchiveJobManager(self.files, self.jobs)
+        self.downloads = downloads or DownloadManager(
+            self.files, self.jobs, self.settings, plugin_dir=plugin_dir, logger=self.logger
+        )
         self.telemetry = telemetry or TelemetryHub(
             TelemetryCollector(storage_paths=self._storage_paths, logger=self.logger),
             logger=self.logger,
@@ -171,6 +177,13 @@ class PocketScopeServer:
         app.router.add_get("/api/jobs/{job_id}/log", self._handle_job_log)
         app.router.add_post("/api/jobs/{job_id}/cancel", self._handle_job_cancel)
         app.router.add_delete("/api/jobs/{job_id}", self._handle_job_delete)
+        app.router.add_post("/api/downloads/url", self._handle_dl_url)
+        app.router.add_post("/api/downloads/torrent/inspect", self._handle_dl_inspect)
+        app.router.add_post("/api/downloads/torrent", self._handle_dl_torrent)
+        app.router.add_post("/api/downloads/{job_id}/pause", self._handle_dl_pause)
+        app.router.add_post("/api/downloads/{job_id}/resume", self._handle_dl_resume)
+        app.router.add_get("/api/settings", self._handle_settings_get)
+        app.router.add_post("/api/settings", self._handle_settings_post)
         app.router.add_get("/api/input/status", self._handle_input_status)
         app.router.add_post("/api/input/text", self._handle_input_text)
         app.router.add_post("/api/input/key", self._handle_input_key)
@@ -507,6 +520,126 @@ class PocketScopeServer:
             return web.json_response({"error": "Job not found"}, status=404)
         return web.json_response({"ok": True}, headers={"Cache-Control": "no-store"})
 
+    # ------------------------------------------------------------- downloads
+
+    async def _handle_dl_url(self, request: web.Request) -> web.StreamResponse:
+        try:
+            body = await self._read_json_body(request)
+            job = await self.downloads.start_url(
+                str(body.get("root", "")),
+                str(body.get("path", "")),
+                str(body.get("url", "")),
+                filename=str(body.get("filename", "") or ""),
+                auto_extract=str(body.get("auto_extract", "") or ""),
+                delete_archive=bool(body.get("delete_archive", False)),
+            )
+            return web.json_response({"job": job}, status=202, headers={"Cache-Control": "no-store"})
+        except FileError as exc:
+            return web.json_response({"error": exc.message}, status=exc.status)
+
+    async def _torrent_request(self, request: web.Request) -> tuple[dict[str, Any], bytes | None]:
+        """Body of the torrent endpoints: JSON (magnet or a .torrent already on
+        the console: ``src_root`` + ``src_path``) or multipart with a
+        ``torrent`` file and an ``options`` JSON field."""
+        if request.content_type.startswith("multipart/"):
+            reader = await request.multipart()
+            opts: dict[str, Any] = {}
+            data: bytes | None = None
+            while True:
+                part = await reader.next()
+                if part is None:
+                    break
+                if part.name == "torrent":
+                    buf = bytearray()
+                    while True:
+                        chunk = await part.read_chunk(65536)
+                        if not chunk:
+                            break
+                        buf += chunk
+                        if len(buf) > MAX_TORRENT_BYTES:
+                            raise FileError(413, "Torrent file is too large")
+                    data = bytes(buf)
+                elif part.name == "options":
+                    raw = await part.read(decode=True)
+                    if len(raw) > 65536:
+                        raise FileError(400, "options too large")
+                    try:
+                        opts = json.loads(raw.decode("utf-8"))
+                    except ValueError as exc:
+                        raise FileError(400, "options must be JSON") from exc
+                    if not isinstance(opts, dict):
+                        raise FileError(400, "options must be a JSON object")
+            if data is None:
+                raise FileError(400, "No .torrent file uploaded")
+            return opts, data
+        body = await self._read_json_body(request)
+        if body.get("src_path"):
+            data = await self.downloads.read_console_torrent(str(body.get("src_root", "")), str(body["src_path"]))
+            return body, data
+        return body, None
+
+    async def _handle_dl_inspect(self, request: web.Request) -> web.StreamResponse:
+        try:
+            opts, data = await self._torrent_request(request)
+            if data is None:
+                raise FileError(400, "Send a .torrent file (magnets are checked once their metadata arrives)")
+            info = self.downloads.inspect(data, str(opts.get("root", "")), str(opts.get("path", "")))
+            return web.json_response(info, headers={"Cache-Control": "no-store"})
+        except FileError as exc:
+            return web.json_response({"error": exc.message}, status=exc.status)
+
+    async def _handle_dl_torrent(self, request: web.Request) -> web.StreamResponse:
+        try:
+            opts, data = await self._torrent_request(request)
+            magnet = str(opts.get("magnet", "") or "")
+            if data is None and not magnet:
+                raise FileError(400, "Send a .torrent file or a magnet link")
+            job = await self.downloads.start_torrent(
+                str(opts.get("root", "")),
+                str(opts.get("path", "")),
+                torrent=data,
+                magnet=magnet,
+                select=opts.get("select"),
+                auto_extract=str(opts.get("auto_extract", "") or ""),
+                delete_archive=bool(opts.get("delete_archive", False)),
+            )
+            return web.json_response({"job": job}, status=202, headers={"Cache-Control": "no-store"})
+        except FileError as exc:
+            return web.json_response({"error": exc.message}, status=exc.status)
+
+    async def _handle_dl_pause(self, request: web.Request) -> web.StreamResponse:
+        try:
+            job = self.downloads.pause(request.match_info.get("job_id", ""))
+            return web.json_response({"ok": True, "job": job}, headers={"Cache-Control": "no-store"})
+        except FileError as exc:
+            return web.json_response({"error": exc.message}, status=exc.status)
+
+    async def _handle_dl_resume(self, request: web.Request) -> web.StreamResponse:
+        try:
+            job = self.downloads.resume(request.match_info.get("job_id", ""))
+            return web.json_response({"ok": True, "job": job}, headers={"Cache-Control": "no-store"})
+        except FileError as exc:
+            return web.json_response({"error": exc.message}, status=exc.status)
+
+    def _settings_payload(self) -> dict[str, Any]:
+        return {"settings": self.settings.user_settings(), "downloads": self.downloads.status()}
+
+    async def _handle_settings_get(self, _request: web.Request) -> web.StreamResponse:
+        return web.json_response(self._settings_payload(), headers={"Cache-Control": "no-store"})
+
+    async def _handle_settings_post(self, request: web.Request) -> web.StreamResponse:
+        try:
+            body = await self._read_json_body(request)
+            self.settings.update_user_settings(body)
+        except FileError as exc:
+            return web.json_response({"error": exc.message}, status=exc.status)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        self.downloads.settings_changed()
+        if self.jobs.inhibitor is not None:
+            self.jobs.inhibitor.update(self.jobs.active_count)
+        return web.json_response(self._settings_payload(), headers={"Cache-Control": "no-store"})
+
     @staticmethod
     async def _input_body(request: web.Request) -> dict[str, Any]:
         try:
@@ -686,7 +819,9 @@ class PocketScopeServer:
 
         ``stop_jobs=False`` (port change) keeps background jobs running."""
         if stop_jobs:
+            self.shutdown_now()
             await self.jobs.shutdown(timeout=0)
+            await self.downloads.close()
         self.logger.debug("Unload: closing clients")
         await self.close_all_clients()
         await self.input.close()
@@ -700,6 +835,16 @@ class PocketScopeServer:
                 await asyncio.wait_for(runner.cleanup(), timeout=3.0)
             except asyncio.TimeoutError:
                 self.logger.warning("PocketScope AppRunner cleanup timed out")
+
+    def shutdown_now(self) -> None:
+        """Synchronous unload step (see main._unload): aria2c gets a bounded
+        (~2 s) graceful stop so its session is flushed, then the jobs are
+        stopped and saved. Safe to call twice."""
+        if getattr(self, "_shut_down", False):
+            return
+        self._shut_down = True
+        self.downloads.shutdown_now()
+        self.jobs.shutdown_now()
 
     async def restart(self, new_port: int) -> None:
         """Stop server, persist new port, and restart."""

@@ -7,3 +7,5 @@ __pycache__/
 *.zip
 .DS_Store
 out/
+# Static aria2c fetched by scripts/fetch_aria2c.py (packed into release zips)
+bin/
