@@ -1429,7 +1429,9 @@ class DownloadManager:
                     if not c.name.endswith(".aria2") and not (c.is_file() and _HASH_TORRENT_RE.match(c.name))]
         if not children:
             raise FileError(500, "Torrent finished but no files were found")
-        seeding = status != "complete" and st.get("seeder") == "true"
+        # aria2 reports "active + seeder" for a moment even with seed-time=0:
+        # only the seeding setting (stored on the job at start) means seeding.
+        seeding = bool((job.get("meta") or {}).get("seed")) and status != "complete" and st.get("seeder") == "true"
         placed: list[Path] = []
         if seeding:
             try:

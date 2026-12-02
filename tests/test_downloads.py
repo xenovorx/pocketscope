@@ -116,7 +116,8 @@ def status(gid):
             with open(path, "wb") as fh:
                 fh.write(b"t" * size)
             d["done"] = size
-            d["status"] = "active" if (seed and d["opts"].get("seed-time") != "0") else "complete"
+            # Real aria2 shows "active + seeder" for a moment even with seed-time=0.
+            d["status"] = "active" if (seed and d["opts"].get("seed-time") != "0") or os.environ.get("FAKE_ARIA2_LINGER") == "1" else "complete"
         else:
             d["done"] = min(size - 1, d.get("done", 0) + size // 4)
     nm = d.get("name", name)
@@ -591,6 +592,20 @@ class Aria2Test(_Base):
             self.assertTrue((self.root / "payload.bin").is_file())
         finally:
             os.environ.pop("FAKE_ARIA2_SEED", None)
+
+    async def test_completion_blip_is_not_seeding_when_seeding_is_off(self) -> None:
+        os.environ["FAKE_ARIA2_LINGER"] = "1"
+        try:
+            with mock.patch.object(dl, "ARIA2_POLL", 0.05):
+                job = await self.mgr.start_torrent("home", "", torrent=make_torrent())
+                final = await self.wait_job(job["id"])
+            self.assertEqual(final["status"], "done", final)
+            self.assertNotIn("seeding", final["detail"])
+            self.assertFalse((self.root / f".pocketscope-dl-{job['id']}").exists())
+            self.assertTrue((self.root / "payload.bin").is_file())
+            self.assertTrue(any(c[0] == "aria2.forceRemove" for c in self.rec()["calls"]))
+        finally:
+            os.environ.pop("FAKE_ARIA2_LINGER", None)
 
     async def test_missing_aria2c(self) -> None:
         self.mgr._aria2_binary = None
