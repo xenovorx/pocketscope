@@ -90,6 +90,10 @@ _SKIP_DIRS = {
 }
 _INSTALLER_RE = re.compile(r"(^(setup|install)|[\s_.\-](setup|installer|install)([\s_.\-\d(]|$)|(setup|installer)$)", re.I)
 _GENERIC_DIRS = {"bin", "bin64", "bin32", "binaries", "win64", "win32", "x64", "x86", "game", "games", "linux", "windows"}
+# Folders that hold loose files of every kind: a lone executable there is named
+# after itself, not after the folder (``~/7z2606-x64.exe`` is not "xenovorx").
+_LOOSE_DIRS = {"downloads", "download", "desktop", "documents", "tmp", "temp"}
+_ARCH_RE = re.compile(r"(?i)\b(x64|x86|x86 64|amd64|arm64|win64|win32|64 ?bit|32 ?bit)\b")
 
 
 def _norm(text: str) -> str:
@@ -143,6 +147,7 @@ def installer_title(filename: str) -> str:
     s = re.sub(r"(?i)\b(setup|installer|install)\b", " ", s)
     s = re.sub(r"(?i)(setup|installer)$", " ", s)
     s = re.sub(r"(?i)\bv?\d+(\.\d+)+\w*\b", " ", s)
+    s = _ARCH_RE.sub(" ", s)
     s = re.sub(r"\s+", " ", s).strip()
     if s and s == s.lower():
         s = s.title()
@@ -648,14 +653,16 @@ class SteamGames:
         return info
 
     def scan(self, root: str, rel: str) -> dict[str, Any]:
-        _, target = self.files.resolve_safe_path(root, rel)
+        root_path, target = self.files.resolve_safe_path(root, rel)
         if target.is_file():
             st = target.stat()
             kind = _candidate_kind(target, st)
             if kind is None:
                 raise FileError(400, "Not a game executable (.exe, AppImage, .sh or Linux binary)")
+            parent = target.parent
+            loose = parent == root_path or parent == self.home or parent.name.lower() in _LOOSE_DIRS
             title = suggest_name(target)
-            if kind == "windows" and is_installer_name(target.name):
+            if loose or (kind == "windows" and is_installer_name(target.name)):
                 title = installer_title(target.name) or title
             return {
                 "name": title,

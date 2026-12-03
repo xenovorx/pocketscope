@@ -102,6 +102,9 @@
   });
 
   function openSheet(title, buildFn) {
+    // The Jobs drawer sits above sheets: close it, or a sheet opened from a
+    // job card (Choose game .exe, Abort, Shortcut) stays hidden behind it.
+    if (jobsState.open) closeJobs();
     sheetSeq += 1;
     sheetTitle.textContent = title;
     sheetBody.replaceChildren();

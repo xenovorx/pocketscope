@@ -273,6 +273,8 @@ class TestRanker(unittest.TestCase):
         self.assertEqual(sg.installer_title("Hollow Knight Setup.exe"), "Hollow Knight")
         self.assertEqual(sg.installer_title("GameInstaller.exe"), "Game")
         self.assertEqual(sg.installer_title("setup.exe"), "")
+        self.assertEqual(sg.installer_title("7z2606-x64.exe"), "7Z2606")
+        self.assertEqual(sg.installer_title("game_setup_win64.exe"), "Game")
 
     def test_app_running(self) -> None:
         proc = FakeProc(self.base / "proc")
@@ -375,6 +377,11 @@ class TestShortcuts(SteamBase):
         res = self.games.scan("games", "Setups/setup_hades_ii_1.0_(777).exe")
         self.assertEqual(res["name"], "Hades Ii")
         self.assertTrue(res["candidates"][0]["installer"])
+        # A lone .exe at the top of a root, or in Downloads, is named after itself.
+        write(self.games_dir / "7z2606-x64.exe")
+        self.assertEqual(self.games.scan("games", "7z2606-x64.exe")["name"], "7Z2606")
+        write(self.games_dir / "Downloads/Celeste_v1.4.exe")
+        self.assertEqual(self.games.scan("games", "Downloads/Celeste_v1.4.exe")["name"], "Celeste")
         write(self.games_dir / "readme.txt")
         with self.assertRaises(FileError):
             self.games.scan("games", "readme.txt")
