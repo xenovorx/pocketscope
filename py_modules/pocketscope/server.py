@@ -22,6 +22,10 @@ from .auth import PinRateLimiter, SessionSigner, SettingsStore, is_same_origin
 from .files import FileError, FileManager
 from .jobs import IdleInhibitor, JobManager
 from .net import list_interfaces
+from .steam_cef import SteamError
+from .steam_games import ART_KINDS, SteamGames
+from .steamgriddb import KINDS as SGDB_KINDS
+from .steamgriddb import SteamGridDB
 from .telemetry import TelemetryCollector, TelemetryHub
 from .uinput_hid import InputError, VirtualInput
 
@@ -115,6 +119,8 @@ class PocketScopeServer:
         jobs: JobManager | None = None,
         downloads: DownloadManager | None = None,
         plugin_dir: Path | None = None,
+        steam: SteamGames | None = None,
+        steamgriddb: SteamGridDB | None = None,
     ) -> None:
         self.settings = settings
         self.pwa_dir = Path(pwa_dir)
@@ -141,6 +147,11 @@ class PocketScopeServer:
         )
         self.input = virtual_input or VirtualInput(logger=self.logger)
         self.clipboard = clipboard or ClipboardBridge(logger=self.logger)
+        self.steam = steam or SteamGames(self.files, self.jobs, logger=self.logger)
+        self.sgdb = steamgriddb or SteamGridDB(lambda: self.settings.steamgriddb_api_key, logger=self.logger)
+        self._bg: set[asyncio.Task[Any]] = set()
+        self._steam_cleanup: asyncio.Task[Any] | None = None
+        self.steam.on_cleanup_needed = self._ensure_steam_cleanup
         self._ws_clients: set[web.WebSocketResponse] = set()
         self._ws_buttons: dict[web.WebSocketResponse, set[str]] = {}
         self._runner: web.AppRunner | None = None
@@ -189,6 +200,20 @@ class PocketScopeServer:
         app.router.add_post("/api/input/key", self._handle_input_key)
         app.router.add_post("/api/input/clipboard", self._handle_input_clipboard)
         app.router.add_post("/api/input/cancel", self._handle_input_cancel)
+        app.router.add_get("/api/steam/status", self._handle_steam_status)
+        app.router.add_get("/api/steam/compat-tools", self._handle_steam_tools)
+        app.router.add_post("/api/steam/scan", self._handle_steam_scan)
+        app.router.add_get("/api/steam/shortcuts", self._handle_steam_shortcuts)
+        app.router.add_post("/api/steam/shortcuts", self._handle_steam_add)
+        app.router.add_get("/api/steam/shortcuts/{appid}", self._handle_steam_shortcut)
+        app.router.add_post("/api/steam/shortcuts/{appid}/artwork", self._handle_steam_artwork)
+        app.router.add_post("/api/steam/install/start", self._handle_install_start)
+        app.router.add_post("/api/steam/install/scan", self._handle_install_scan)
+        app.router.add_post("/api/steam/install/finish", self._handle_install_finish)
+        app.router.add_post("/api/steam/install/abort", self._handle_install_abort)
+        app.router.add_post("/api/steam/run-in-prefix", self._handle_run_in_prefix)
+        app.router.add_get("/api/steam/artwork/search", self._handle_art_search)
+        app.router.add_get("/api/steam/artwork/assets", self._handle_art_assets)
         app.router.add_get("/ws", self._handle_ws)
         return app
 
@@ -640,6 +665,169 @@ class PocketScopeServer:
             self.jobs.inhibitor.update(self.jobs.active_count)
         return web.json_response(self._settings_payload(), headers={"Cache-Control": "no-store"})
 
+    # ------------------------------------------------------------- steam
+
+    @staticmethod
+    def _steam_error(exc: FileError | SteamError) -> web.StreamResponse:
+        return web.json_response({"error": exc.message}, status=exc.status, headers={"Cache-Control": "no-store"})
+
+    @staticmethod
+    def _ok(data: Any, status: int = 200) -> web.StreamResponse:
+        return web.json_response(data, status=status, headers={"Cache-Control": "no-store"})
+
+    async def _handle_steam_status(self, _request: web.Request) -> web.StreamResponse:
+        status = await self.steam.status()
+        status["steamgriddb"] = self.sgdb.enabled
+        return self._ok(status)
+
+    async def _handle_steam_tools(self, request: web.Request) -> web.StreamResponse:
+        try:
+            raw = request.query.get("appid", "0")
+            return self._ok(await self.steam.compat_tools(int(raw) if raw.isdigit() else 0))
+        except (FileError, SteamError) as exc:
+            return self._steam_error(exc)
+
+    async def _handle_steam_scan(self, request: web.Request) -> web.StreamResponse:
+        try:
+            body = await self._read_json_body(request)
+            res = await asyncio.to_thread(self.steam.scan, str(body.get("root", "")), str(body.get("path", "")))
+            return self._ok(res)
+        except (FileError, SteamError) as exc:
+            return self._steam_error(exc)
+
+    async def _handle_steam_shortcuts(self, _request: web.Request) -> web.StreamResponse:
+        try:
+            return self._ok({"shortcuts": await self.steam.list_shortcuts()})
+        except (FileError, SteamError) as exc:
+            return self._steam_error(exc)
+
+    async def _handle_steam_shortcut(self, request: web.Request) -> web.StreamResponse:
+        try:
+            return self._ok({"shortcut": await self.steam.shortcut(request.match_info.get("appid", ""))})
+        except (FileError, SteamError) as exc:
+            return self._steam_error(exc)
+
+    async def _handle_steam_add(self, request: web.Request) -> web.StreamResponse:
+        try:
+            body = await self._read_json_body(request)
+            info = await self.steam.add_shortcut(
+                str(body.get("root", "")),
+                str(body.get("path", "")),
+                str(body.get("name", "")),
+                str(body.get("compat_tool", "") or ""),
+                move_appimage=bool(body.get("move_appimage", False)),
+                clear_ld_preload=bool(body.get("clear_ld_preload", False)),
+            )
+            return self._ok({"ok": True, "shortcut": info})
+        except (FileError, SteamError) as exc:
+            return self._steam_error(exc)
+
+    async def _handle_install_start(self, request: web.Request) -> web.StreamResponse:
+        try:
+            body = await self._read_json_body(request)
+            job = await self.steam.start_install(
+                str(body.get("root", "")),
+                str(body.get("path", "")),
+                str(body.get("name", "")),
+                str(body.get("compat_tool", "") or ""),
+            )
+            return self._ok({"job": job}, status=202)
+        except (FileError, SteamError) as exc:
+            return self._steam_error(exc)
+
+    async def _handle_install_scan(self, request: web.Request) -> web.StreamResponse:
+        try:
+            body = await self._read_json_body(request)
+            res = await self.steam.install_scan(
+                str(body.get("job_id", "")),
+                str(body.get("root", "") or ""),
+                str(body.get("path", "") or ""),
+                all_files=bool(body.get("all", False)),
+            )
+            return self._ok(res)
+        except (FileError, SteamError) as exc:
+            return self._steam_error(exc)
+
+    async def _handle_install_finish(self, request: web.Request) -> web.StreamResponse:
+        try:
+            body = await self._read_json_body(request)
+            res = await self.steam.install_finish(
+                str(body.get("job_id", "")),
+                str(body.get("root", "") or ""),
+                str(body.get("path", "") or ""),
+                path=str(body.get("exe", "") or ""),
+            )
+            return self._ok(res)
+        except (FileError, SteamError) as exc:
+            return self._steam_error(exc)
+
+    async def _handle_install_abort(self, request: web.Request) -> web.StreamResponse:
+        try:
+            body = await self._read_json_body(request)
+            res = await self.steam.install_abort(
+                str(body.get("job_id", "")), delete_prefix=bool(body.get("delete_prefix", False))
+            )
+            return self._ok(res)
+        except (FileError, SteamError) as exc:
+            return self._steam_error(exc)
+
+    async def _handle_run_in_prefix(self, request: web.Request) -> web.StreamResponse:
+        try:
+            body = await self._read_json_body(request)
+            job = await self.steam.run_in_prefix(body.get("appid"), str(body.get("root", "")), str(body.get("path", "")))
+            return self._ok({"job": job}, status=202)
+        except (FileError, SteamError) as exc:
+            return self._steam_error(exc)
+
+    async def _handle_art_search(self, request: web.Request) -> web.StreamResponse:
+        try:
+            return self._ok({"games": await self.sgdb.search(request.query.get("q", ""))})
+        except FileError as exc:
+            return self._steam_error(exc)
+
+    async def _handle_art_assets(self, request: web.Request) -> web.StreamResponse:
+        try:
+            kind = request.query.get("kind", "")
+            return self._ok({"assets": await self.sgdb.assets(request.query.get("game_id", ""), kind)})
+        except FileError as exc:
+            return self._steam_error(exc)
+
+    async def _handle_steam_artwork(self, request: web.Request) -> web.StreamResponse:
+        """Body ``{kind, url}`` applies one SteamGridDB image; ``{game_id}``
+        applies the top-rated image of every kind."""
+        try:
+            body = await self._read_json_body(request)
+            # A real non-Steam shortcut before anything is downloaded or written.
+            appid = await self.steam.require_shortcut(request.match_info.get("appid", ""))
+            if body.get("game_id") is not None:
+                applied: list[str] = []
+                missing: list[str] = []
+                failed: list[dict[str, str]] = []
+                for kind in ART_KINDS:
+                    if kind not in SGDB_KINDS:
+                        continue
+                    try:
+                        assets = await self.sgdb.assets(body.get("game_id"), kind)
+                        if not assets:
+                            missing.append(kind)
+                            continue
+                        data, ext = await self.sgdb.fetch_image(assets[0]["url"])
+                        await self.steam.set_artwork(appid, kind, data, ext)
+                        applied.append(kind)
+                    except (FileError, SteamError) as exc:
+                        if exc.status == 400 and not applied and not failed:
+                            raise  # the key or the game id itself is wrong
+                        failed.append({"kind": kind, "error": exc.message})
+                return self._ok({"ok": True, "applied": applied, "missing": missing, "failed": failed})
+            kind = str(body.get("kind", ""))
+            if kind not in ART_KINDS:
+                raise FileError(400, "Unknown artwork kind")
+            data, ext = await self.sgdb.fetch_image(str(body.get("url", "")))
+            res = await self.steam.set_artwork(appid, kind, data, ext)
+            return self._ok(res)
+        except (FileError, SteamError) as exc:
+            return self._steam_error(exc)
+
     @staticmethod
     async def _input_body(request: web.Request) -> dict[str, Any]:
         try:
@@ -813,6 +1001,33 @@ class PocketScopeServer:
         self.running = True
         self.last_error = ""
         self.logger.info("PocketScope listening on 0.0.0.0:%s", self.settings.port)
+        self._ensure_steam_cleanup(30.0)
+
+    def _spawn(self, coro: Any) -> None:
+        task = asyncio.get_running_loop().create_task(coro)
+        self._bg.add(task)
+        task.add_done_callback(self._bg.discard)
+
+    def _ensure_steam_cleanup(self, delay: float = 60.0) -> None:
+        if self._steam_cleanup is None or self._steam_cleanup.done():
+            self._steam_cleanup = asyncio.get_running_loop().create_task(self._steam_cleanup_loop(delay))
+            self._bg.add(self._steam_cleanup)
+            self._steam_cleanup.add_done_callback(self._bg.discard)
+
+    async def _steam_cleanup_loop(self, delay: float, every: float = 60.0) -> None:
+        """Temporary shortcuts left by an interrupted or still-running
+        Run-in-prefix. Steam may not be up yet at boot, so wait; retry while
+        any is left, then stop (nothing runs while there is nothing to do)."""
+        while True:
+            await asyncio.sleep(delay)
+            delay = every
+            try:
+                if await self.steam.cleanup_pending() == 0:
+                    return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - best effort, retried
+                self.logger.debug("Steam cleanup skipped: %s", exc)
 
     async def stop(self, stop_jobs: bool = True) -> None:
         """Close all WebSocket clients and clean up AppRunner within Decky unload timeout.
@@ -822,6 +1037,8 @@ class PocketScopeServer:
             self.shutdown_now()
             await self.jobs.shutdown(timeout=0)
             await self.downloads.close()
+        for task in list(self._bg):
+            task.cancel()
         self.logger.debug("Unload: closing clients")
         await self.close_all_clients()
         await self.input.close()

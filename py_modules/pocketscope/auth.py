@@ -47,6 +47,7 @@ class SettingsStore:
             "speed_limit_kbps": 0,
             "throttle_while_gaming": True,
             "throttle_limit_kbps": 5120,
+            "steamgriddb_api_key": "",
         }
 
     def load(self) -> dict[str, Any]:
@@ -108,13 +109,34 @@ class SettingsStore:
         "throttle_limit_kbps": (int, 64, 10_000_000),
     }
 
+    # Secrets the PWA may set or clear but never read back.
+    SECRET_SETTINGS: dict[str, re.Pattern[str]] = {
+        "steamgriddb_api_key": re.compile(r"^[A-Za-z0-9]{16,64}$"),
+    }
+
     def user_settings(self) -> dict[str, Any]:
-        return {key: self.data.get(key, self._defaults()[key]) for key in self.USER_SETTINGS}
+        out = {key: self.data.get(key, self._defaults()[key]) for key in self.USER_SETTINGS}
+        for key in self.SECRET_SETTINGS:
+            out[f"{key}_set"] = bool(self.data.get(key))
+        return out
+
+    @property
+    def steamgriddb_api_key(self) -> str:
+        return str(self.data.get("steamgriddb_api_key") or "")
 
     def update_user_settings(self, changes: dict[str, Any]) -> dict[str, Any]:
         """Validate and save a partial update of the user settings."""
         clean: dict[str, Any] = {}
         for key, val in changes.items():
+            secret = self.SECRET_SETTINGS.get(key)
+            if secret is not None:
+                if not isinstance(val, str):
+                    raise ValueError(f"{key} must be text")
+                val = val.strip()
+                if val and not secret.match(val):
+                    raise ValueError("That doesn't look like a SteamGridDB API key")
+                clean[key] = val
+                continue
             spec = self.USER_SETTINGS.get(key)
             if spec is None:
                 raise ValueError(f"Unknown setting: {key}")

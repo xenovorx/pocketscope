@@ -20,10 +20,9 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-import aiohttp
+from .steam_cef import BIG_PICTURE, DEFAULT_CEF_URL, SteamCef, SteamError
 
-DEFAULT_CEF_URL = "http://127.0.0.1:8080"
-STEAM_TAB_TITLES = ("Steam Big Picture Mode",)
+STEAM_TAB_TITLES = BIG_PICTURE
 MAX_CLIPBOARD = 64 * 1024
 
 _COPY_JS = """(() => {
@@ -111,48 +110,20 @@ class ClipboardBridge:
         raise ClipboardError(503, "Could not set the console clipboard (" + "; ".join(errors) + ")")
 
     async def _set_via_cef(self, text: str) -> bool:
-        timeout = aiohttp.ClientTimeout(total=4.0)
         try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(f"{self.cef_url}/json") as resp:
-                    tabs = await resp.json(content_type=None)
-                tab = next(
-                    (
-                        t
-                        for title in self.tab_titles
-                        for t in tabs
-                        if isinstance(t, dict) and t.get("title") == title and t.get("webSocketDebuggerUrl")
-                    ),
-                    None,
-                )
-                if tab is None:
-                    raise ClipboardError(503, "Big Picture tab not found (is Steam in Game Mode?)")
-                async with session.ws_connect(tab["webSocketDebuggerUrl"], max_msg_size=0) as ws:
-                    await ws.send_json(
-                        {
-                            "id": 1,
-                            "method": "Runtime.evaluate",
-                            "params": {
-                                "expression": _COPY_JS % json.dumps(text),
-                                "returnByValue": True,
-                                "userGesture": True,
-                            },
-                        }
-                    )
-                    while True:
-                        msg = await ws.receive_json(timeout=3.0)
-                        if msg.get("id") == 1:
-                            break
-        except ClipboardError:
-            raise
-        except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError, KeyError, TypeError) as exc:
-            raise ClipboardError(503, f"Steam CEF unreachable ({type(exc).__name__})") from exc
-        if "error" in msg:
-            raise ClipboardError(503, str(msg["error"].get("message", "CDP error")))
-        result = msg.get("result", {})
-        if "exceptionDetails" in result:
-            raise ClipboardError(503, "copy script threw")
-        return bool(result.get("result", {}).get("value"))
+            value = await SteamCef(self.cef_url, logger=self.logger).evaluate(
+                _COPY_JS % json.dumps(text),
+                tabs=self.tab_titles,
+                timeout=3.0,
+                await_promise=False,
+                user_gesture=True,
+                missing_message="Big Picture tab not found (is Steam in Game Mode?)",
+            )
+        except SteamError as exc:
+            if exc.status == 502:
+                raise ClipboardError(503, "copy script threw") from exc
+            raise ClipboardError(503, exc.message) from exc
+        return bool(value)
 
     async def _set_via_cli(self, tool: str, text: str) -> None:
         binary = shutil.which(tool, path=self.search_path)

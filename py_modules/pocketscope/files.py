@@ -161,6 +161,26 @@ class FileManager:
                 return root
         raise FileError(404, f"Unknown root: {root_id}")
 
+    def locate(self, path: str | os.PathLike[str]) -> tuple[str, str] | None:
+        """``(root_id, rel_path)`` of an absolute path inside a root (the
+        deepest matching root), or None."""
+        try:
+            real = os.path.realpath(path)
+        except OSError:
+            return None
+        best: tuple[str, str, str] | None = None
+        for root in self.current_roots():
+            try:
+                root_real = os.path.realpath(root.path)
+            except OSError:
+                continue
+            if os.path.commonpath([root_real, real]) != root_real:
+                continue
+            if best is None or len(root_real) > len(best[2]):
+                rel = os.path.relpath(real, root_real)
+                best = (root.id, "" if rel == "." else rel, root_real)
+        return (best[0], best[1]) if best else None
+
     @staticmethod
     def validate_name(name: str) -> str:
         """Validate a single filename or folder name segment."""

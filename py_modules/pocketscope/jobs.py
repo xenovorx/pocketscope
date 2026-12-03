@@ -463,8 +463,14 @@ class JobManager:
             shutil.rmtree(p, ignore_errors=True)
 
     def _prune(self) -> None:
+        # Jobs whose meta says "keep" (an install waiting for Finish/Abort, a
+        # temporary Steam shortcut not removed yet) are never pruned.
         finished = sorted(
-            (j for j in self._jobs.values() if j.get("status") in FINISHED_STATUSES),
+            (
+                j
+                for j in self._jobs.values()
+                if j.get("status") in FINISHED_STATUSES and not (j.get("meta") or {}).get("keep")
+            ),
             key=lambda j: j.get("finished_at") or j.get("updated_at") or 0,
             reverse=True,
         )
@@ -742,6 +748,25 @@ class JobManager:
             self._save_soon()
         self._schedule_push(job_id, immediate=status_changed)
 
+    def set_meta(
+        self, job_id: str, detail: str | None = None, *, fields: dict[str, Any] | None = None, **meta: Any
+    ) -> None:
+        """Change ``meta`` (and optionally ``detail``) of any job, finished or
+        not: follow-up actions on a finished job (an installer's Finish).
+        ``fields`` may settle a finished job's ``status``/``error`` too."""
+        job = self._jobs.get(job_id)
+        if job is None:
+            return
+        job.setdefault("meta", {}).update(meta)
+        if detail is not None:
+            job["detail"] = detail
+        for key in ("status", "error"):
+            if fields and key in fields and job.get("status") not in ACTIVE_STATUSES:
+                job[key] = fields[key]
+        job["updated_at"] = time.time()
+        self._save_now()
+        self._schedule_push(job_id, immediate=True)
+
     def _update_speed(self, job: dict[str, Any], now: float) -> None:
         done = int(job.get("bytes_done") or 0)
         prev = self._speed.get(job["id"])
@@ -897,6 +922,9 @@ class JobManager:
             return False
         if job.get("status") in ACTIVE_STATUSES or job_id in self._runtime:
             raise ValueError("Job is still running")
+        keep = (job.get("meta") or {}).get("keep")
+        if keep:
+            raise ValueError(str(keep))
         self._jobs.pop(job_id, None)
         self._run_remover(job)
         self._delete_log(job_id)

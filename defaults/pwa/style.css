@@ -1244,3 +1244,29 @@ button:disabled { opacity: 0.55; cursor: not-allowed; transform: none; }
 .dl-files { display: flex; flex-direction: column; gap: 6px; max-height: 34vh; overflow-y: auto; }
 .dl-file { word-break: break-all; align-items: flex-start; }
 .dl-warn { color: var(--err); }
+
+/* Steam: Add to Steam, installers, shortcuts, artwork */
+.job-note { color: var(--secondary); font-size: 12px; line-height: 1.4; padding: 4px 2px; }
+.progress-track.indeterminate .progress-fill { width: 35% !important; animation: st-indeterminate 1.4s ease-in-out infinite; }
+@keyframes st-indeterminate { from { margin-left: -35%; } to { margin-left: 100%; } }
+.fs-badge.win { background: rgba(108, 99, 255, 0.18); color: var(--primary); }
+.fs-badge.lin { background: rgba(68, 226, 205, 0.14); color: var(--secondary); }
+.st-cands { display: flex; flex-direction: column; max-height: 34vh; overflow-y: auto; border: 1px solid var(--border); border-radius: 10px; }
+.st-cand { display: flex; gap: 10px; align-items: center; padding: 10px; border-bottom: 1px solid var(--border); cursor: pointer; }
+.st-cand:last-child { border-bottom: 0; }
+.st-cand input { width: 18px; height: 18px; accent-color: var(--accent); flex-shrink: 0; }
+.st-cand-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.st-cand-name { font-size: 13px; word-break: break-all; }
+.st-path { word-break: break-all; }
+.st-list { max-height: 52vh; }
+.st-seg { grid-template-columns: repeat(5, 1fr); }
+.st-seg .seg-btn { padding: 8px 2px; font-size: 12px; }
+.st-art-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; max-height: 46vh; overflow-y: auto; }
+.st-art-wide, .st-art-hero, .st-art-logo { grid-template-columns: repeat(2, 1fr); }
+.st-art-icon { grid-template-columns: repeat(4, 1fr); }
+.st-art-grid .fs-meta, .st-art-grid .job-error { grid-column: 1 / -1; }
+.st-art { padding: 0; border: 2px solid transparent; border-radius: 8px; background: var(--surface-lowest); overflow: hidden; cursor: pointer; min-height: 48px; }
+.st-art img { display: block; width: 100%; height: auto; }
+.st-art-logo .st-art { background: repeating-conic-gradient(#2a2c38 0% 25%, #1b1c24 0% 50%) 50% / 16px 16px; }
+.st-art.applied { border-color: var(--secondary); }
+.st-art:disabled { opacity: 0.6; }

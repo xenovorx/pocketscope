@@ -82,7 +82,16 @@
     fsError.hidden = false;
   }
 
+  // Every open/close bumps the sheet generation: an async answer for a sheet
+  // that was closed or replaced in the meantime checks sheetGuard() and stops.
+  let sheetSeq = 0;
+  function sheetGuard() {
+    const id = sheetSeq;
+    return () => id === sheetSeq;
+  }
+
   function closeSheet() {
+    sheetSeq += 1;
     sheetBackdrop.hidden = true;
     sheetBody.replaceChildren();
   }
@@ -93,6 +102,7 @@
   });
 
   function openSheet(title, buildFn) {
+    sheetSeq += 1;
     sheetTitle.textContent = title;
     sheetBody.replaceChildren();
     buildFn(sheetBody);
@@ -267,6 +277,13 @@
         body.append(exFolderBtn, exHereBtn);
       }
 
+      if (entry.is_dir || GAME_EXT_RE.test(entry.name)) {
+        body.appendChild(button("Add to Steam", "btn-secondary", () => openAddToSteamSheet(entry, rel)));
+      }
+      if (!entry.is_dir && EXE_RE.test(entry.name)) {
+        body.appendChild(button("Run in a game's prefix…", "btn-secondary", () => openPrefixGamePicker(entry, rel)));
+      }
+
       const renameBtn = document.createElement("button");
       renameBtn.type = "button";
       renameBtn.className = "btn-secondary";
@@ -392,6 +409,7 @@
     paused: "Paused",
   };
   const RESUMABLE = new Set(["paused", "interrupted", "error"]);
+  const INSTALL_PENDING = new Set(["installing", "pick_exe"]);
 
   function formatSpeed(bps) {
     return bps > 0 ? `${formatBytes(bps)}/s` : "";
@@ -416,7 +434,9 @@
   // "Clear finished" must never throw away a download that can still be
   // resumed (paused, or interrupted/failed with its partial data kept).
   function clearable(job) {
-    return !ACTIVE.has(job.status) && job.status !== "paused" && !(job.meta && job.meta.resumable);
+    const m = job.meta || {};
+    if (job.kind === "steam_install" && INSTALL_PENDING.has(m.stage)) return false; // still needs Finish / Abort
+    return !ACTIVE.has(job.status) && job.status !== "paused" && !m.resumable;
   }
 
   function sortedJobs() {
@@ -490,7 +510,7 @@
     jobsPill.hidden = false;
     const failed = jobs.some((j) => j.status === "error" && !jobsState.seen.has(j.id));
     if (active.length === 1) {
-      jobsPill.textContent = `Jobs ${active[0].percent || 0}%`;
+      jobsPill.textContent = (active[0].meta || {}).indeterminate ? "Jobs …" : `Jobs ${active[0].percent || 0}%`;
     } else if (active.length > 1) {
       jobsPill.textContent = `Jobs ${active.length}`;
     } else {
@@ -522,7 +542,7 @@
   function jobMetaText(job) {
     const bits = [];
     if (ACTIVE.has(job.status)) {
-      bits.push(`${job.percent || 0}%`);
+      if (!(job.meta || {}).indeterminate) bits.push(`${job.percent || 0}%`);
       if (job.detail) bits.push(job.detail);
       if (job.bytes_total) bits.push(`${formatBytes(job.bytes_done || 0)} / ${formatBytes(job.bytes_total)}`);
       const sp = formatSpeed(job.speed_bps);
@@ -530,7 +550,7 @@
       const eta = formatEta(job.eta_s);
       if (eta) bits.push(eta);
     } else {
-      if (job.status === "done" && job.detail) bits.push(job.detail);
+      if ((job.status === "done" || (job.meta || {}).stage === "aborted") && job.detail) bits.push(job.detail);
       if (RESUMABLE.has(job.status) && (job.meta || {}).resumable && job.bytes_done) {
         bits.push(job.bytes_total ? `${formatBytes(job.bytes_done)} / ${formatBytes(job.bytes_total)}` : formatBytes(job.bytes_done));
       }
@@ -541,7 +561,7 @@
 
   function cardKey(job) {
     const m = job.meta || {};
-    return `${job.status}|${jobsState.logs.has(job.id) ? 1 : 0}|${m.pausable ? 1 : 0}${m.resumable ? 1 : 0}`;
+    return `${job.status}|${jobsState.logs.has(job.id) ? 1 : 0}|${m.pausable ? 1 : 0}${m.resumable ? 1 : 0}|${m.stage || ""}`;
   }
 
   function renderJobCard(job) {
@@ -556,14 +576,15 @@
     title.textContent = job.title;
     const chip = document.createElement("span");
     chip.className = `job-chip job-chip-${job.status}`;
-    chip.textContent = STATUS_LABEL[job.status] || job.status;
+    const needsYou = job.kind === "steam_install" && !active && INSTALL_PENDING.has((job.meta || {}).stage);
+    chip.textContent = needsYou ? "Needs you" : STATUS_LABEL[job.status] || job.status;
     head.append(title, chip);
     card.appendChild(head);
 
     let fill = null;
     if (active) {
       const track = document.createElement("div");
-      track.className = "progress-track";
+      track.className = (job.meta || {}).indeterminate ? "progress-track indeterminate" : "progress-track";
       fill = document.createElement("div");
       fill.className = "progress-fill";
       fill.style.width = `${job.percent || 0}%`;
@@ -608,6 +629,13 @@
     if (active) {
       actions.appendChild(jobAction("Cancel", "btn-danger", `/api/jobs/${jid}/cancel`));
     }
+    if (job.kind === "steam_install" && !active && INSTALL_PENDING.has(meta.stage)) {
+      actions.appendChild(jobButton("Choose game .exe", "btn-primary", () => openInstallFinishSheet(job)));
+      actions.appendChild(jobButton("Abort", "btn-danger", () => openInstallAbortSheet(job)));
+    }
+    if (job.kind === "steam_install" && meta.stage === "finished" && meta.appid) {
+      actions.appendChild(jobButton("Shortcut", "btn-secondary", () => openShortcutSheet({ appid: meta.appid, name: meta.name })));
+    }
     if (job.root) {
       actions.appendChild(
         jobButton("Open folder", "btn-secondary", () => {
@@ -629,7 +657,7 @@
       if (pre) void loadJobLog(job.id, pre);
     });
     actions.appendChild(logBtn);
-    if (!active) {
+    if (!active && !meta.keep) {
       actions.appendChild(
         jobButton("Remove", "btn-ghost", async () => {
           try {
@@ -660,12 +688,12 @@
     return idx === -1 ? "" : rel.slice(0, idx);
   }
 
-  function showJobsToast(msg) {
+  function showJobsToast(msg, info) {
     const note = document.createElement("div");
-    note.className = "job-error";
+    note.className = info ? "job-note" : "job-error";
     note.textContent = msg;
     jobsList.before(note);
-    window.setTimeout(() => note.remove(), 4000);
+    window.setTimeout(() => note.remove(), info ? 9000 : 4000);
   }
 
   function renderJobs() {
@@ -679,7 +707,7 @@
       jobsState.cards.clear();
       const empty = document.createElement("div");
       empty.className = "fs-empty";
-      empty.textContent = "No jobs yet. Extractions and downloads show up here.";
+      empty.textContent = "No jobs yet. Extractions, downloads and game installers show up here.";
       jobsList.replaceChildren(empty);
       return;
     }
@@ -1127,22 +1155,34 @@
         cap.value = String(st.throttle_limit_kbps || 5120);
         cap.disabled = !throttle.box.checked;
         throttle.box.addEventListener("change", () => (cap.disabled = !throttle.box.checked));
+        const sgdbKey = textInput(st.steamgriddb_api_key_set ? "Key saved (type a new one to replace it)" : "Paste your API key", "password");
+        const sgdbClear = checkRow("Remove the saved key", false);
+        sgdbClear.lab.hidden = !st.steamgriddb_api_key_set;
         const msg = el("div", "fs-meta");
         const save = button("Save", "btn-primary", async () => {
           save.disabled = true;
           msg.textContent = "";
+          const payload = {
+            inhibit_sleep: inhibit.box.checked,
+            allow_seeding: seed.box.checked,
+            speed_limit_kbps: Number(speed.value) || 0,
+            throttle_while_gaming: throttle.box.checked,
+            throttle_limit_kbps: Number(cap.value) || 5120,
+          };
+          if (sgdbClear.box.checked) payload.steamgriddb_api_key = "";
+          else if (sgdbKey.value.trim()) payload.steamgriddb_api_key = sgdbKey.value.trim();
           try {
-            await apiJson("/api/settings", {
+            const res = await apiJson("/api/settings", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                inhibit_sleep: inhibit.box.checked,
-                allow_seeding: seed.box.checked,
-                speed_limit_kbps: Number(speed.value) || 0,
-                throttle_while_gaming: throttle.box.checked,
-                throttle_limit_kbps: Number(cap.value) || 5120,
-              }),
+              body: JSON.stringify(payload),
             });
+            const set = Boolean((res.settings || {}).steamgriddb_api_key_set);
+            sgdbKey.value = "";
+            sgdbKey.placeholder = set ? "Key saved (type a new one to replace it)" : "Paste your API key";
+            sgdbClear.box.checked = false;
+            sgdbClear.lab.hidden = !set;
+            steamState.status = null;
             msg.textContent = "Saved.";
           } catch (e) {
             msg.textContent = e.message;
@@ -1157,11 +1197,676 @@
           throttle.lab,
           labelled("Limit while a game runs (KB/s)", cap),
           seed.lab,
+          el("div", "card-kicker", "Steam artwork"),
+          labelled("SteamGridDB API key (optional, from steamgriddb.com → Preferences → API)", sgdbKey),
+          sgdbClear.lab,
           save,
           msg
         );
       })();
     });
+  }
+
+  // ---------------------------------------------------------------------
+  // Steam: Add to Steam, Windows installers, prefixes, SteamGridDB artwork
+  // ---------------------------------------------------------------------
+  const JSON_HDR = { "Content-Type": "application/json" };
+  const GAME_EXT_RE = /\.(exe|appimage|sh|x86_64|x86)$/i;
+  const EXE_RE = /\.exe$/i;
+  const steamState = { status: null, tools: null };
+  const ART_KINDS = [
+    ["capsule", "Portrait"],
+    ["wide", "Wide"],
+    ["hero", "Hero"],
+    ["logo", "Logo"],
+    ["icon", "Icon"],
+  ];
+
+  async function steamStatus(force) {
+    if (!steamState.status || force) steamState.status = await apiJson("/api/steam/status");
+    return steamState.status;
+  }
+
+  async function compatTools() {
+    if (!steamState.tools) steamState.tools = await apiJson("/api/steam/compat-tools");
+    return steamState.tools;
+  }
+
+  async function ensureRoots() {
+    // Pickers need the Files roots, also when Files was never opened.
+    if (fsState.roots.length) return;
+    const data = await apiJson("/api/fs/list");
+    fsState.roots = data.roots || [];
+  }
+
+  function defaultDest() {
+    return { root: fsState.root || (fsState.roots[0] || {}).id || "", path: fsState.root ? fsState.path || "" : "" };
+  }
+
+  function postJson(url, payload) {
+    return apiJson(url, { method: "POST", headers: JSON_HDR, body: JSON.stringify(payload || {}) });
+  }
+
+  function note(text, cls = "fs-meta") {
+    return el("div", cls, text);
+  }
+
+  function setNote(node, text, isError) {
+    node.textContent = text;
+    node.className = isError ? "job-error" : "fs-meta";
+  }
+
+  function openInFiles(root, path) {
+    closeSheet();
+    if (jobsState.open) closeJobs();
+    fsState.loaded = true;
+    selectTab("files");
+    void loadDir(root, path);
+  }
+
+  function candidateList(cands, onSelect) {
+    const list = el("div", "st-cands");
+    const group = `st-cand-${Math.random().toString(36).slice(2)}`;
+    cands.forEach((c, i) => {
+      const row = el("label", "st-cand");
+      const radio = el("input");
+      radio.type = "radio";
+      radio.name = group;
+      radio.checked = i === 0;
+      radio.addEventListener("change", () => {
+        if (radio.checked) onSelect(i);
+      });
+      const badge = el("span", `fs-badge ${c.kind === "windows" ? "win" : "lin"}`, c.kind === "windows" ? "WIN" : "LINUX");
+      const text = el("span", "st-cand-text");
+      text.append(
+        el("span", "st-cand-name", c.rel || c.name),
+        el("span", "fs-meta", [formatBytes(c.size), c.installer ? "looks like an installer" : ""].filter(Boolean).join(" · "))
+      );
+      row.append(radio, badge, text);
+      list.appendChild(row);
+    });
+    return list;
+  }
+
+  function filePicker(dest, accept, onPick) {
+    // Browse folders and pick one file that ``accept(name)`` allows.
+    const wrap = el("div", "dl-picker");
+    const head = el("div", "dl-picker-head");
+    const rootSel = el("select", "select");
+    for (const r of fsState.roots) {
+      const opt = el("option", "", r.label);
+      opt.value = r.id;
+      opt.selected = r.id === dest.root;
+      rootSel.appendChild(opt);
+    }
+    const up = button("↑ Up", "btn-ghost");
+    head.append(rootSel, up);
+    const where = el("div", "fs-meta st-path");
+    const list = el("div", "dl-picker-list");
+    wrap.append(head, where, list);
+    async function show() {
+      where.textContent = `${rootLabel(dest.root)}/${dest.path}`;
+      list.replaceChildren(note("Loading…"));
+      try {
+        const qs = new URLSearchParams({ root: dest.root, path: dest.path });
+        const data = await apiJson(`/api/fs/list?${qs.toString()}`);
+        list.replaceChildren();
+        const entries = (data.entries || []).filter((e) => e.is_dir || accept(e.name));
+        if (!entries.length) list.appendChild(note("Nothing to pick here."));
+        for (const e of entries) {
+          list.appendChild(
+            button(`${e.is_dir ? "📁" : "▶"} ${e.name}`, "dl-folder", () => {
+              if (e.is_dir) {
+                dest.path = joinRelPath(dest.path, e.name);
+                void show();
+              } else {
+                onPick({ root: dest.root, path: joinRelPath(dest.path, e.name), name: e.name });
+              }
+            })
+          );
+        }
+      } catch (err) {
+        list.replaceChildren(note(err.message, "job-error"));
+      }
+      up.disabled = !dest.path;
+    }
+    rootSel.addEventListener("change", () => {
+      dest.root = rootSel.value;
+      dest.path = "";
+      void show();
+    });
+    up.addEventListener("click", () => {
+      dest.path = parentPath(dest.path);
+      void show();
+    });
+    return { el: wrap, show };
+  }
+
+  function artworkPanel(appid, gameName) {
+    const wrap = el("div", "dl-box st-art-panel");
+    const row = el("div", "dl-row");
+    const q = textInput("Game name on SteamGridDB");
+    q.value = gameName || "";
+    const find = button("Search", "btn-secondary");
+    row.append(q, find);
+    const results = el("div", "dl-picker-list");
+    const detail = el("div", "dl-box");
+    wrap.append(el("div", "card-kicker", "Artwork from SteamGridDB"), row, results, detail);
+    let searchSeq = 0;
+    let kindSeq = 0;
+
+    async function apply(payload, msg) {
+      return postJson(`/api/steam/shortcuts/${encodeURIComponent(appid)}/artwork`, payload).catch((e) => {
+        setNote(msg, e.message, true);
+        return null;
+      });
+    }
+
+    function pick(g) {
+      results.replaceChildren(note(`Game: ${g.name}${g.year ? ` (${g.year})` : ""}`));
+      const msg = note("");
+      const best = button("Apply the top image of each kind", "btn-primary", async () => {
+        best.disabled = true;
+        setNote(msg, "Downloading and applying…");
+        const r = await apply({ game_id: g.id }, msg);
+        if (r) {
+          const missing = (r.missing || []).length ? ` · none on SteamGridDB: ${r.missing.join(", ")}` : "";
+          const failed = (r.failed || []).length ? ` · failed: ${r.failed.map((f) => `${f.kind} (${f.error})`).join(", ")}` : "";
+          setNote(msg, `Applied: ${(r.applied || []).join(", ") || "nothing"}${missing}${failed}`, !!failed && !(r.applied || []).length);
+        }
+        best.disabled = false;
+      });
+      const seg = el("div", "seg st-seg");
+      const grid = el("div", "st-art-grid");
+      detail.replaceChildren(best, msg, el("div", "dl-label", "Or choose each one"), seg, grid);
+      async function showKind(kind, label) {
+        for (const b of seg.children) b.classList.toggle("active", b.dataset.kind === kind);
+        grid.className = `st-art-grid st-art-${kind}`;
+        grid.replaceChildren(note("Loading…"));
+        const my = ++kindSeq;
+        try {
+          const qs = new URLSearchParams({ game_id: String(g.id), kind });
+          const data = await apiJson(`/api/steam/artwork/assets?${qs.toString()}`);
+          if (my !== kindSeq) return;
+          grid.replaceChildren();
+          if (!(data.assets || []).length) grid.appendChild(note("None on SteamGridDB."));
+          for (const a of data.assets || []) {
+            const tile = el("button", "st-art");
+            tile.type = "button";
+            const img = el("img");
+            img.src = a.thumb;
+            img.alt = "";
+            img.loading = "lazy";
+            img.referrerPolicy = "no-referrer";
+            tile.appendChild(img);
+            tile.addEventListener("click", async () => {
+              tile.disabled = true;
+              setNote(msg, `Applying ${label.toLowerCase()}…`);
+              const r = await apply({ kind, url: a.url }, msg);
+              if (r) {
+                for (const t of grid.children) t.classList.remove("applied");
+                tile.classList.add("applied");
+                setNote(msg, `${label} applied.`);
+              }
+              tile.disabled = false;
+            });
+            grid.appendChild(tile);
+          }
+        } catch (e) {
+          if (my === kindSeq) grid.replaceChildren(note(e.message, "job-error"));
+        }
+      }
+      for (const [kind, label] of ART_KINDS) {
+        const b = button(label, "seg-btn", () => void showKind(kind, label));
+        b.dataset.kind = kind;
+        seg.appendChild(b);
+      }
+    }
+
+    async function search() {
+      const term = q.value.trim();
+      if (!term) return;
+      results.replaceChildren(note("Searching…"));
+      detail.replaceChildren();
+      const my = ++searchSeq;
+      kindSeq += 1;
+      try {
+        const data = await apiJson(`/api/steam/artwork/search?q=${encodeURIComponent(term)}`);
+        if (my !== searchSeq) return;
+        results.replaceChildren();
+        if (!(data.games || []).length) results.appendChild(note("No match. Try a shorter name."));
+        for (const g of data.games || []) {
+          results.appendChild(
+            button(`${g.name}${g.year ? ` (${g.year})` : ""}${g.verified ? " ✓" : ""}`, "dl-folder", () => {
+              kindSeq += 1;
+              pick(g);
+            })
+          );
+        }
+      } catch (e) {
+        if (my === searchSeq) results.replaceChildren(note(e.message, "job-error"));
+      }
+    }
+    find.addEventListener("click", () => void search());
+    q.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") void search();
+    });
+    if (q.value) void search();
+    return wrap;
+  }
+
+  async function artworkOrHint(appid, name) {
+    try {
+      const st = await steamStatus();
+      if (st.steamgriddb) return artworkPanel(appid, name);
+    } catch {
+      // fall through to the hint
+    }
+    return note("Tip: save a SteamGridDB API key in Settings (⚙) to pick artwork here.");
+  }
+
+  function openAddToSteamSheet(entry, rel) {
+    const root = fsState.root;
+    openSheet(`Add ${entry.name} to Steam`, (body) => {
+      const alive = sheetGuard();
+      const status = note("Looking for the game's executable…");
+      body.appendChild(status);
+      void (async () => {
+        let scan;
+        let st;
+        try {
+          [scan, st] = await Promise.all([postJson("/api/steam/scan", { root, path: rel }), steamStatus(true)]);
+        } catch (e) {
+          setNote(status, e.message, true);
+          return;
+        }
+        if (!alive()) return;
+        if (!st.available) {
+          setNote(status, `Steam isn't reachable: ${st.error || "is Steam running?"}`, true);
+          return;
+        }
+        const cands = scan.candidates || [];
+        if (!cands.length) {
+          setNote(status, "No game executable (.exe, AppImage, .sh or Linux binary) found here.", true);
+          return;
+        }
+        status.remove();
+        let sel = 0;
+        const name = textInput("Name in Steam");
+        name.value = scan.name || entry.name;
+        name.autocapitalize = "words";
+        const toolSel = el("select", "select");
+        const protonField = labelled("Proton version", toolSel);
+        const installer = checkRow("Run it as a Windows installer first (setup.exe)", false);
+        const installerHint = note("");
+        const moveAppimage = checkRow("Move the AppImage to ~/AppImages", false);
+        const ldPreload = checkRow('Launch with LD_PRELOAD="" (fixes some native games on NVIDIA; the Steam overlay then stays off)', false);
+        const go = button("Add to Steam", "btn-primary");
+        const msg = note("");
+        let toolsLoaded = false;
+        let toolsReady = false;
+        let busy = false;
+        const syncGo = () => {
+          go.disabled = busy || (cands[sel].kind === "windows" && !toolsReady);
+        };
+
+        function placeholder(text) {
+          const opt = el("option", "", text);
+          opt.value = ""; // never sent as a Proton name
+          return opt;
+        }
+
+        async function loadTools() {
+          if (toolsLoaded) return;
+          toolsLoaded = true;
+          const loading = placeholder("Loading…");
+          loading.disabled = true;
+          loading.selected = true;
+          toolSel.replaceChildren(loading);
+          try {
+            const t = await compatTools();
+            toolSel.replaceChildren();
+            for (const tool of t.tools || []) {
+              const extra = tool.is_default ? " (Steam default)" : tool.is_legacy ? " (old)" : "";
+              const opt = el("option", "", `${tool.display_name}${extra}`);
+              opt.value = tool.name;
+              opt.selected = tool.name === t.default;
+              toolSel.appendChild(opt);
+            }
+            if (!toolSel.options.length) toolSel.appendChild(placeholder("Steam's default Proton"));
+          } catch (e) {
+            // PocketScope then asks Steam for its own default version.
+            toolSel.replaceChildren(placeholder("Steam's default Proton (list unavailable)"));
+            setNote(msg, `Proton list: ${e.message}`, true);
+          }
+          toolsReady = true;
+          syncGo();
+        }
+
+        function refresh() {
+          const c = cands[sel];
+          const win = c.kind === "windows";
+          protonField.hidden = !win;
+          installer.lab.hidden = !win;
+          moveAppimage.lab.hidden = win || !/\.appimage$/i.test(c.name);
+          ldPreload.lab.hidden = win;
+          installerHint.textContent =
+            win && c.installer && !installer.box.checked
+              ? "This looks like an installer: tick the box above to install the game first."
+              : win && installer.box.checked
+                ? "Steam runs it with Proton; finish it on the console, then pick the game's .exe in Jobs."
+                : "";
+          go.textContent = win && installer.box.checked ? "Start the installer" : "Add to Steam";
+          syncGo();
+          if (win) void loadTools();
+        }
+        installer.box.addEventListener("change", refresh);
+
+        go.addEventListener("click", async () => {
+          const c = cands[sel];
+          if (!c.loc) {
+            setNote(msg, "That file is outside the Files roots.", true);
+            return;
+          }
+          const win = c.kind === "windows";
+          if (busy || (win && !toolsReady)) return;
+          const payload = { root: c.loc.root, path: c.loc.path, name: name.value.trim(), compat_tool: win ? toolSel.value : "" };
+          busy = true;
+          syncGo();
+          setNote(msg, "Talking to Steam…");
+          try {
+            if (win && installer.box.checked) {
+              const data = await postJson("/api/steam/install/start", payload);
+              if (data.job) upsertJob(data.job);
+              if (!alive()) return;
+              closeSheet();
+              openJobs();
+              showJobsToast("Finish the installer on the console (the Input tab's trackpad helps), then tap “Choose game .exe”.", true);
+              return;
+            }
+            payload.move_appimage = moveAppimage.box.checked;
+            payload.clear_ld_preload = ldPreload.box.checked;
+            const data = await postJson("/api/steam/shortcuts", payload);
+            const sc = data.shortcut || {};
+            if (fsState.loaded) void loadDir(fsState.root, fsState.path);
+            const art = await artworkOrHint(sc.appid, sc.name);
+            if (!alive()) return;
+            body.replaceChildren(
+              el("p", "card-meta", `“${sc.name}” is in your Steam library${sc.compat_tool_name ? ` (${sc.compat_tool_name})` : ""}.`),
+              art
+            );
+          } catch (e) {
+            busy = false;
+            syncGo();
+            setNote(msg, e.message, true);
+          }
+        });
+
+        const exeLabel = cands.length > 1 ? `Executable (${cands.length} found, best guess first)` : "Executable";
+        body.append(
+          labelled("Name", name),
+          labelled(exeLabel, candidateList(cands, (i) => {
+            sel = i;
+            refresh();
+          })),
+          protonField,
+          installer.lab,
+          installerHint,
+          moveAppimage.lab,
+          ldPreload.lab,
+          go,
+          msg
+        );
+        refresh();
+      })();
+    });
+  }
+
+  function openInstallFinishSheet(job) {
+    const meta = job.meta || {};
+    openSheet(`Finish ${meta.name || job.title}`, (body) => {
+      const alive = sheetGuard();
+      let scanSeq = 0;
+      const status = note("Looking for new .exe files in the prefix…");
+      const list = el("div");
+      const msg = note("");
+      const finish = button("Use this .exe", "btn-primary");
+      finish.disabled = true;
+      const other = button("Look in another folder", "btn-secondary");
+      const openPfx = button("Open the prefix in Files", "btn-secondary");
+      openPfx.hidden = true;
+      body.append(status, list, finish, other, openPfx, msg);
+      let cands = [];
+      let sel = 0;
+
+      async function scan(extra) {
+        setNote(status, "Scanning…");
+        list.replaceChildren();
+        finish.disabled = true;
+        const my = ++scanSeq;
+        try {
+          const data = await postJson("/api/steam/install/scan", { job_id: job.id, ...(extra || {}) });
+          if (my !== scanSeq || !alive()) return;
+          if (data.prefix) {
+            openPfx.hidden = false;
+            openPfx.onclick = () => openInFiles(data.prefix.root, data.prefix.path);
+          }
+          cands = data.candidates || [];
+          sel = 0;
+          if (!cands.length) {
+            setNote(status, data.note || "No new .exe found. If you installed outside C:\\, look in that folder.");
+            return;
+          }
+          setNote(status, `${cands.length} .exe file(s), best guess first:`);
+          list.appendChild(candidateList(cands, (i) => (sel = i)));
+          finish.disabled = false;
+        } catch (e) {
+          if (my === scanSeq) setNote(status, e.message, true);
+        }
+      }
+
+      other.addEventListener("click", async () => {
+        other.disabled = true;
+        try {
+          await ensureRoots();
+        } catch (e) {
+          other.disabled = false;
+          setNote(msg, e.message, true);
+          return;
+        }
+        if (!alive()) return;
+        const dest = defaultDest();
+        const all = checkRow("Show every .exe, not only the new ones", false);
+        const picker = folderPicker(dest, () => {});
+        const go = button("Scan this folder", "btn-secondary", () => void scan({ root: dest.root, path: dest.path, all: all.box.checked }));
+        const box = el("div", "dl-box");
+        box.append(picker.el, all.lab, go);
+        other.replaceWith(box);
+        void picker.show();
+      });
+
+      finish.addEventListener("click", async () => {
+        const c = cands[sel];
+        if (!c) return;
+        finish.disabled = true;
+        setNote(msg, "Pointing the shortcut at the game…");
+        try {
+          const data = await postJson("/api/steam/install/finish", { job_id: job.id, exe: c.path });
+          if (data.job) upsertJob(data.job);
+          const sc = data.shortcut || {};
+          const art = await artworkOrHint(sc.appid, sc.name);
+          if (!alive()) return;
+          body.replaceChildren(
+            el("p", "card-meta", `Done: “${sc.name}” now starts ${c.name}, with the prefix the installer used.`),
+            art
+          );
+        } catch (e) {
+          finish.disabled = false;
+          setNote(msg, e.message, true);
+        }
+      });
+      void scan();
+    });
+  }
+
+  function openInstallAbortSheet(job) {
+    openSheet(`Abort ${(job.meta || {}).name || job.title}`, (body) => {
+      const alive = sheetGuard();
+      const del = checkRow("Also delete the prefix (everything the installer put in it)", false);
+      const msg = note("");
+      const go = button("Remove the shortcut", "btn-danger", async () => {
+        go.disabled = true;
+        try {
+          const data = await postJson("/api/steam/install/abort", { job_id: job.id, delete_prefix: del.box.checked });
+          if (data.job) upsertJob(data.job);
+          if (data.warning) showJobsToast(data.warning);
+          if (alive()) closeSheet();
+        } catch (e) {
+          go.disabled = false;
+          setNote(msg, e.message, true);
+        }
+      });
+      body.append(el("p", "card-meta", "The Steam shortcut made for this installer is removed."), del.lab, go, msg);
+    });
+  }
+
+  async function startRunInPrefix(appid, loc, msg, alive) {
+    try {
+      const data = await postJson("/api/steam/run-in-prefix", { appid, root: loc.root, path: loc.path });
+      if (data.job) upsertJob(data.job);
+      if (!alive()) return true;
+      closeSheet();
+      openJobs();
+      showJobsToast("It runs on the console now; finish it there.", true);
+      return true;
+    } catch (e) {
+      setNote(msg, e.message, true);
+      return false;
+    }
+  }
+
+  function openRunInPrefixPicker(sc) {
+    openSheet(`Run an .exe in ${sc.name}`, (body) => {
+      const alive = sheetGuard();
+      const msg = note("Loading folders…");
+      body.append(el("p", "card-meta", "Pick a patch, mod installer or redistributable. It runs with the game's Proton and prefix; the game's shortcut stays as it is."), msg);
+      let busy = false;
+      void (async () => {
+        try {
+          await ensureRoots();
+        } catch (e) {
+          setNote(msg, e.message, true);
+          return;
+        }
+        if (!alive()) return;
+        setNote(msg, "");
+        const picker = filePicker(defaultDest(), (n) => EXE_RE.test(n), async (loc) => {
+          if (busy) return;
+          busy = true;
+          setNote(msg, `Starting ${loc.name}…`);
+          if (!(await startRunInPrefix(sc.appid, loc, msg, alive))) busy = false;
+        });
+        msg.before(picker.el);
+        void picker.show();
+      })();
+    });
+  }
+
+  function openPrefixGamePicker(entry, rel) {
+    const loc = { root: fsState.root, path: rel };
+    openSheet(`Run ${entry.name} in…`, (body) => {
+      const alive = sheetGuard();
+      let busy = false;
+      const q = textInput("Search games");
+      const list = el("div", "dl-picker-list st-list");
+      const msg = note("Loading games with a Proton prefix…");
+      body.append(q, msg, list);
+      let all = [];
+      const render = () => {
+        const term = q.value.trim().toLowerCase();
+        list.replaceChildren();
+        for (const s of all.filter((x) => !term || x.name.toLowerCase().includes(term)).slice(0, 200)) {
+          list.appendChild(
+            button(s.name, "dl-folder", async () => {
+              if (busy) return;
+              busy = true;
+              setNote(msg, `Starting ${entry.name} in ${s.name}…`);
+              if (!(await startRunInPrefix(s.appid, loc, msg, alive))) busy = false;
+            })
+          );
+        }
+      };
+      q.addEventListener("input", render);
+      void (async () => {
+        try {
+          const data = await apiJson("/api/steam/shortcuts");
+          if (!alive()) return;
+          all = (data.shortcuts || []).filter((s) => s.has_prefix);
+          setNote(msg, all.length ? "Pick the game whose prefix it should run in:" : "No non-Steam game has a Proton prefix yet.");
+          render();
+        } catch (e) {
+          setNote(msg, e.message, true);
+        }
+      })();
+    });
+  }
+
+  function openShortcutSheet(sc) {
+    openSheet(sc.name || "Shortcut", (body) => {
+      const alive = sheetGuard();
+      const info = note("Loading…");
+      body.appendChild(info);
+      void (async () => {
+        let d;
+        try {
+          d = (await apiJson(`/api/steam/shortcuts/${encodeURIComponent(sc.appid)}`)).shortcut;
+        } catch (e) {
+          setNote(info, e.message, true);
+          return;
+        }
+        if (!alive()) return;
+        info.className = "fs-meta st-path";
+        info.textContent = [d.exe, d.compat_tool_name ? `Proton: ${d.compat_tool_name}` : "Native (no Proton)"].filter(Boolean).join(" · ");
+        if (d.prefix) body.appendChild(button("Open the prefix (drive_c) in Files", "btn-secondary", () => openInFiles(d.prefix.root, d.prefix.path)));
+        if (d.compat_tool && d.has_prefix) body.appendChild(button("Run an .exe in this prefix…", "btn-secondary", () => openRunInPrefixPicker(d)));
+        const art = await artworkOrHint(d.appid, d.name);
+        if (alive()) body.appendChild(art);
+      })();
+    });
+  }
+
+  function openShortcutsSheet() {
+    openSheet("Steam shortcuts", (body) => {
+      const alive = sheetGuard();
+      const q = textInput("Search");
+      const status = note("Loading…");
+      const list = el("div", "dl-picker-list st-list");
+      body.append(q, status, list);
+      let all = [];
+      const render = () => {
+        const term = q.value.trim().toLowerCase();
+        list.replaceChildren();
+        for (const s of all.filter((x) => !term || x.name.toLowerCase().includes(term)).slice(0, 300)) {
+          list.appendChild(button(`${s.name}${s.has_prefix ? "  · prefix" : ""}`, "dl-folder", () => openShortcutSheet(s)));
+        }
+      };
+      q.addEventListener("input", render);
+      void (async () => {
+        try {
+          const data = await apiJson("/api/steam/shortcuts");
+          if (!alive()) return;
+          all = data.shortcuts || [];
+          setNote(status, `${all.length} non-Steam shortcuts, recently played first. Add new ones from Files (⋯ on a game folder or .exe).`);
+          render();
+        } catch (e) {
+          setNote(status, e.message, true);
+        }
+      })();
+    });
+  }
+
+  for (const btn of document.querySelectorAll("[data-steam-shortcuts]")) {
+    btn.addEventListener("click", openShortcutsSheet);
   }
 
   fsDownloadBtn.addEventListener("click", () => openDownloadSheet());

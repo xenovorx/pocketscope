@@ -5,6 +5,7 @@ A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin that 
 - **Files**: browse the console, upload and download in both directions, make folders, rename, delete, and extract `.zip`, `.tar.*`, `.7z` and `.rar` archives.
 - **Downloads**: paste a link, pick a `.torrent` (from the phone or one already on the console) or paste a magnet, choose the folder, and the console downloads it itself. Pause and resume, pick which files of a torrent you want, optionally unpack archives afterwards and delete them, cap the speed, and let PocketScope slow downloads down automatically while a game runs.
 - **Jobs**: long tasks (archive extraction, downloads) run on the console with live progress, a log and Cancel. They keep going when the phone locks or the page closes, and while a job runs PocketScope holds a logind idle inhibitor (`systemd-inhibit --what=idle`), released as soon as the last job ends.
+- **Steam games**: add a game folder, `.exe`, AppImage or `.sh` to Steam as a non-Steam shortcut from **Files** (PocketScope picks the likely executable and lets you choose the Proton version). Run a Windows `setup.exe` with Proton first, then pick the installed game's `.exe` and the same shortcut keeps the prefix the installer filled. Open any shortcut's Proton prefix (`drive_c`) in Files, run a patch or redistributable inside a game's prefix, and, with your own SteamGridDB API key, pick artwork. No Heroic or other launcher needed, and the library updates at once (no Steam restart).
 - **Monitor**: live CPU, GPU, VRAM, RAM, fans, drive temperatures, storage and battery. Sensors are only read while a phone has this tab open, so an unwatched console pays nothing.
 - **Input**: type text into Steam or a game, set the console clipboard (any language or emoji) and paste it, quick keys (Esc, arrows, Alt+Enter, F1–F12…), and a touch trackpad.
 
@@ -34,6 +35,7 @@ To update, install the newer zip the same way. To uninstall, use Decky's plugin 
 - **Rotate token / Disconnect all** in the panel signs out every paired phone. An optional 4-digit PIN (rate-limited) lets a phone pair without the QR code.
 - It is plain HTTP. Use it on networks you trust, or over Tailscale.
 - **Downloads** accept only `http://`/`https://` links and refuse the console's own loopback addresses (checked on every redirect and at DNS time). Query strings and passwords in links, and tracker URLs in magnets, are left out of job titles and logs; job logs are private to your user (`0700`/`0600`). Torrent paths are checked before anything is written, and files land in a hidden staging folder until they are complete. `aria2c` runs only while a torrent does, listens on `127.0.0.1` with a random secret that is never on its command line, and stops about a minute after the last torrent (or with the plugin). Seeding is off by default.
+- **Steam games** talk to Steam's own UI through the same local Chromium debug port Decky uses; PocketScope never edits `shortcuts.vdf`. Windows shortcuts keep `LD_PRELOAD` (the Steam overlay needs it); clearing it is an opt-in for native Linux games only. A SteamGridDB API key is stored in the plugin's private (`0600`) settings file, is never sent back to the phone or written to logs, and artwork is only downloaded from SteamGridDB's own HTTPS hosts (PNG/JPEG, size-capped).
 - The plugin runs as your normal user (`flags: []`), never as root, so uploaded and extracted files belong to you. File access is limited to your home folder and mounted drives (`/run/media/<user>`, `/mnt`); symlink and `..` escapes are blocked and archive members are checked before anything is extracted.
 
 ## Requirements and distro notes
@@ -44,6 +46,7 @@ To update, install the newer zip the same way. To uninstall, use Decky's plugin 
 - **Archives**: `.zip` and `.tar.*` work everywhere. `.7z` needs `7z` or `bsdtar`, `.rar` needs `unrar` or `bsdtar`.
 - **Telemetry**: Intel (`coretemp`) and AMD (`k10temp`, `zenpower`) CPUs; AMD GPUs through sysfs (APUs such as the Steam Deck's included); NVIDIA through `nvidia-smi` when it is installed. A runtime-suspended NVIDIA GPU on a hybrid laptop is shown as asleep instead of being woken every second. A fan is flagged as stopped only after it has been seen spinning, so empty motherboard headers stay quiet.
 - **Input** uses `/dev/uinput`. Steam's udev rules normally give the logged-in user access; if not, the Input tab says so. **Type** sends US-keyboard key presses, so it expects a US layout; use **Paste** for anything else.
+- **Steam games** need Steam running (Game Mode or desktop). Proton versions are Steam's own list. Changing a shortcut's Proton version in Steam deletes its prefix, so after an installer PocketScope only repoints the shortcut and never touches the tool. Installers that unpack to `Z:\` or a Linux path: use "Look in another folder" when choosing the game's `.exe`.
 - **Clipboard** is set through Steam's own Big Picture window (via the local Chromium debug port that Decky already uses), so it works in Game Mode without extra tools, and under Gamescope it reaches games too. `wl-copy`, `xclip` or `xsel` are used as fallbacks when installed.
 - Tested on CachyOS Handheld Edition (Intel + NVIDIA desktop). Steam Deck (SteamOS) testing is in progress.
 
@@ -65,7 +68,7 @@ python3 scripts/package.py                           # -> out/pocketscope-v<vers
 |---|---|
 | `src/` | Quick Access Menu panel (React, `@decky/ui`) with the QR code |
 | `main.py` | Decky entry point (`_main`, `_unload`, the panel's RPC calls) |
-| `py_modules/pocketscope/` | Backend: `server.py` (aiohttp), `auth.py`, `files.py`, `archives.py`, `jobs.py`, `downloads.py`, `telemetry.py`, `uinput_hid.py`, `clipboard.py`, `net.py` |
+| `py_modules/pocketscope/` | Backend: `server.py` (aiohttp), `auth.py`, `files.py`, `archives.py`, `jobs.py`, `downloads.py`, `telemetry.py`, `uinput_hid.py`, `clipboard.py`, `steam_cef.py`, `steam_games.py`, `steamgriddb.py`, `net.py` |
 | `defaults/pwa/` | The phone web app (plain HTML/CSS/JS, no build step). Decky's packager copies `defaults/*` to the plugin root, so it ships as `pwa/` |
 | `tests/` | `unittest` suite with fixture `/proc` and `/sys` trees and a mocked `/dev/uinput` |
 | `scripts/` | Release zip builder, screenshot renderer, static `aria2c` fetcher |
