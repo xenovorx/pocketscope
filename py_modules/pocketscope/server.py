@@ -15,6 +15,7 @@ from urllib.parse import quote
 from aiohttp import WSMsgType, web
 
 from . import __version__
+from . import apps as apps_routes
 from .archives import ArchiveJobManager
 from .clipboard import ClipboardBridge, ClipboardError
 from .downloads import MAX_TORRENT_BYTES, DownloadManager
@@ -218,6 +219,7 @@ class PocketScopeServer:
         app.router.add_get("/api/steam/artwork/search", self._handle_art_search)
         app.router.add_get("/api/steam/artwork/assets", self._handle_art_assets)
         app.router.add_get("/ws", self._handle_ws)
+        apps_routes.register_routes(app, self)
         return app
 
     def _storage_paths(self) -> list[tuple[str, Path]]:
