@@ -40,6 +40,7 @@ from aiohttp import web
 from .downloads import tls_context
 from .files import FileError, FileManager
 from .jobs import ACTIVE_STATUSES, JobCancelled, JobContext, JobManager
+from .steam_cef import SteamError
 
 APP_ID_RE = re.compile(r"^[A-Za-z0-9_]+(\.[A-Za-z0-9_-]+){2,}$")
 MAX_APP_ID = 255
@@ -983,6 +984,8 @@ def register_routes(app: web.Application, server: Any) -> None:
                 return await fn(request)
             except FileError as exc:
                 return _err(exc)
+            except SteamError as exc:
+                return web.json_response({"error": str(exc)}, status=exc.status, headers={"Cache-Control": "no-store"})
 
         return wrapped
 

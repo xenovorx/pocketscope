@@ -241,6 +241,20 @@ class TestLibraryActions(LibraryBase):
         res = await self.games.remove(3000000104)
         self.assertFalse(res["prefix_deleted"])
 
+    async def test_add_command_shortcut_warms_ids_cache_and_kind(self) -> None:
+        await self.games.list_shortcuts()
+        exe = self.base / "flatpak"
+        exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        exe.chmod(0o755)
+        info = await self.games.add_command_shortcut("mGBA", str(exe), "run io.mgba.mGBA")
+        appid = int(info["appid"])
+        write(self.grid / f"{appid}p.png", PNG)
+        n = len(self.fake.calls)
+        self.assertEqual((await self.games.cover_file(appid)).name, f"{appid}p.png")
+        self.assertNotIn("_JS_LIST", [c for c, _ in self.fake.calls[n:]])
+        self.assertEqual(self.games._kinds.get(appid), "linux")
+        self.assertEqual(await self.games.require_shortcut(appid), appid)
+
 
 class TestFinishWithName(SteamBase):
     async def test_finish_renames_and_keeps_appid(self) -> None:

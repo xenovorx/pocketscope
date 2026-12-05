@@ -2854,6 +2854,16 @@
         }
         if (!alive()) return;
         kindLine.textContent = kindText(d);
+        if (d.compat_tool && !d.compat_tool_name) {
+          compatTools()
+            .then((t) => {
+              const match = (t.tools || []).find((x) => x.name === d.compat_tool);
+              if (alive() && match && match.display_name) {
+                kindLine.textContent = kindText({ ...d, compat_tool_name: match.display_name });
+              }
+            })
+            .catch(() => {});
+        }
         if (d.prefix) {
           adv.appendChild(button("Open the game's Windows files (C: drive)", "btn-secondary", () => openInFiles(d.prefix.root, d.prefix.path)));
         }

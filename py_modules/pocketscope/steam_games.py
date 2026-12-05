@@ -1486,6 +1486,7 @@ class SteamGames:
                 compat_tool="",
                 default_tool=False,
             )
+            self._remember(info["appid"], "linux")
         self.logger.info("Added Steam command shortcut %s (%s)", info.get("appid"), path.name)
         info["exe"] = _unquote(info.get("exe"))
         info["start_dir"] = _unquote(info.get("start_dir"))

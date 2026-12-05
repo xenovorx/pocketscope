@@ -723,6 +723,17 @@ class TestRoutes(unittest.IsolatedAsyncioTestCase):
         r = await self.client.post("/api/flatpak/shortcut", json={"app_id": "host"})
         self.assertEqual(r.status, 400)
 
+    async def test_shortcut_steam_error_returns_503_json(self) -> None:
+        from pocketscope.steam_cef import SteamError
+
+        async def boom(*_a: object, **_kw: object) -> dict[str, object]:
+            raise SteamError(503, "Steam is not reachable")
+
+        self.server.steam.add_command_shortcut = boom  # type: ignore[method-assign]
+        r = await self.client.post("/api/flatpak/shortcut", json={"app_id": "com.microsoft.Edge"})
+        self.assertEqual(r.status, 503)
+        self.assertEqual((await r.json())["error"], "Steam is not reachable")
+
     async def test_auth_and_same_origin(self) -> None:
         posts = ["search", "remotes/enable-flathub", "install", "update", "uninstall", "overrides", "shortcut"]
         for p in posts:
