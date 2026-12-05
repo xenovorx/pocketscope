@@ -20,6 +20,7 @@ from .archives import ArchiveJobManager
 from .clipboard import ClipboardBridge, ClipboardError
 from .downloads import MAX_TORRENT_BYTES, DownloadManager
 from .auth import PinRateLimiter, SessionSigner, SettingsStore, is_same_origin
+from . import flatpaks as flatpak_routes
 from .files import FileError, FileManager
 from .jobs import IdleInhibitor, JobManager
 from .net import list_interfaces
@@ -224,6 +225,7 @@ class PocketScopeServer:
         app.router.add_get("/api/steam/artwork/assets", self._handle_art_assets)
         app.router.add_get("/ws", self._handle_ws)
         apps_routes.register_routes(app, self)
+        flatpak_routes.register_routes(app, self)
         return app
 
     def _storage_paths(self) -> list[tuple[str, Path]]:

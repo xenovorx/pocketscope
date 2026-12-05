@@ -1457,3 +1457,37 @@ class SteamGames:
                 if not await self._remove_temp(job["id"], int(meta["temp_appid"]), int(meta.get("appid") or 0)):
                     left += 1
         return left
+
+    # ------------------------------------------------- command shortcuts (9c)
+
+    async def add_command_shortcut(self, name: str, exe: str, launch_options: str) -> dict[str, Any]:
+        """A native shortcut that runs ``exe`` with ``launch_options`` (Phase 9c:
+        ``/usr/bin/flatpak`` + ``run <app_id>``). Never Proton: no
+        ``SpecifyCompatTool``. Only reached through ``POST /api/flatpak/shortcut``
+        with a checked app id; no route passes an arbitrary command here."""
+        name = _clean_name(name)
+        path = Path(str(exe or ""))
+        if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
+            raise FileError(400, "Program not found")
+        opts = str(launch_options or "").strip()
+        if re.search(r"[\x00-\x1f\x7f]", opts) or len(opts) > 1024:
+            raise FileError(400, "Invalid launch options")
+        if opts.startswith("%command%"):
+            # Steam drops a leading %command% and runs the rest as a shell
+            # command (see Lessons and Gotchas): never send one.
+            raise FileError(400, "Launch options must not start with %command%")
+        async with self._lock:
+            info = await self._js(
+                _JS_ADD,
+                name=name,
+                exe=str(path),
+                start_dir=str(self.home),
+                launch_options=opts,
+                compat_tool="",
+                default_tool=False,
+            )
+        self.logger.info("Added Steam command shortcut %s (%s)", info.get("appid"), path.name)
+        info["exe"] = _unquote(info.get("exe"))
+        info["start_dir"] = _unquote(info.get("start_dir"))
+        info["kind"] = "linux"
+        return info
