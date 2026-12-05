@@ -275,6 +275,32 @@ class TestRanker(unittest.TestCase):
         self.assertEqual(sg.installer_title("setup.exe"), "")
         self.assertEqual(sg.installer_title("7z2606-x64.exe"), "7Z2606")
         self.assertEqual(sg.installer_title("game_setup_win64.exe"), "Game")
+        self.assertEqual(sg.installer_title("setup_hollow_quest_v1.2_(67890).exe"), "Hollow Quest")
+        self.assertEqual(sg.installer_title("setup_hollow_knight_1.5.78.11833_(64bit)_(52132).exe"), "Hollow Knight")
+        self.assertEqual(sg.installer_title("setup_half-life_2.exe"), "Half-Life 2")
+
+    def test_clean_title(self) -> None:
+        table = {
+            "Escape from Ever After [FitGirl Repack]": "Escape from Ever After",
+            "Escape from Ever After (v2.7.4, MULTi6) [FitGirl Repack]": "Escape from Ever After",
+            "Born of Bread (vRC2.44d + Windows 7 Fix, MULTi6) "
+            "[FitGirl Repack, Selective Download - from 1.8 GB]": "Born of Bread",
+            "Hollow Quest v1.2 (GOG)": "Hollow Quest",
+            "The.Witcher.3.Wild.Hunt-GOG": "The Witcher 3 Wild Hunt",
+            "Hades.II.v1.0.Build.1234-RUNE": "Hades II",
+            "Some Game (EN, DE, FR)": "Some Game",
+            "Stalker 2 Heart of Chornobyl-TENOKE": "Stalker 2 Heart of Chornobyl",
+        }
+        for name in ("Half-Life 2", "Doom 64", "1000xRESIST", "F-ZERO", "PAC-MAN", "X-COM", "CYBERPUNK-2077",
+                     "Game (2019)", "Grand Theft Auto V"):
+            table[name] = name
+        for raw, want in table.items():
+            self.assertEqual(sg.clean_title(raw), want, raw)
+        self.assertEqual(sg.clean_title("[FitGirl Repack]"), "[FitGirl Repack]")  # nothing left: old name
+        folder = self.base / "Escape from Ever After [FitGirl Repack]"
+        folder.mkdir()
+        self.assertEqual(sg.suggest_name(folder), "Escape from Ever After")
+        self.assertEqual(sg.suggest_name(write(self.base / "Hollow Quest v1.2 (GOG)/bin/game.exe")), "Hollow Quest")
 
     def test_app_running(self) -> None:
         proc = FakeProc(self.base / "proc")

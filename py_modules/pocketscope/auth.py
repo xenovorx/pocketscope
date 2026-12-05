@@ -47,6 +47,7 @@ class SettingsStore:
             "speed_limit_kbps": 0,
             "throttle_while_gaming": True,
             "throttle_limit_kbps": 5120,
+            "show_hidden_files": False,
             "steamgriddb_api_key": "",
         }
 
@@ -107,6 +108,7 @@ class SettingsStore:
         "speed_limit_kbps": (int, 0, 10_000_000),
         "throttle_while_gaming": (bool, 0, 0),
         "throttle_limit_kbps": (int, 64, 10_000_000),
+        "show_hidden_files": (bool, 0, 0),
     }
 
     # Secrets the PWA may set or clear but never read back.

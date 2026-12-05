@@ -103,7 +103,7 @@
 
   function openSheet(title, buildFn) {
     // The Jobs drawer sits above sheets: close it, or a sheet opened from a
-    // job card (Choose game .exe, Abort, Shortcut) stays hidden behind it.
+    // job card (Pick the game file, Abort, Shortcut) stays hidden behind it.
     if (jobsState.open) closeJobs();
     sheetSeq += 1;
     sheetTitle.textContent = title;
@@ -120,7 +120,10 @@
     }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(data.error || `Request failed (${res.status})`);
+      const err = new Error(data.error || `Request failed (${res.status})`);
+      err.status = res.status;
+      err.data = data;
+      throw err;
     }
     return data;
   }
@@ -207,6 +210,17 @@
         ? `Folder${mtime ? ` · ${mtime}` : ""}`
         : `${formatBytes(entry.size)}${mtime ? ` · ${mtime}` : ""}`;
 
+      if (entry.protected) {
+        const lock = document.createElement("span");
+        lock.className = "fs-lock";
+        lock.title = "Protected: Steam or Decky need this folder";
+        lock.setAttribute("aria-label", "Protected folder");
+        lock.innerHTML =
+          '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" ' +
+          'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/>' +
+          '<path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>';
+        nameEl.prepend(lock);
+      }
       info.append(nameEl, metaEl);
       mainBtn.append(badge, info);
 
@@ -239,7 +253,7 @@
         const dlBtn = document.createElement("button");
         dlBtn.type = "button";
         dlBtn.className = "btn-primary";
-        dlBtn.textContent = "Download";
+        dlBtn.textContent = "Save to phone";
         dlBtn.addEventListener("click", () => {
           closeSheet();
           const qs = new URLSearchParams({ root: fsState.root, path: rel });
@@ -283,8 +297,9 @@
       if (entry.is_dir || GAME_EXT_RE.test(entry.name)) {
         body.appendChild(button("Add to Steam", "btn-secondary", () => openAddToSteamSheet(entry, rel)));
       }
-      if (!entry.is_dir && EXE_RE.test(entry.name)) {
-        body.appendChild(button("Run in a game's prefix…", "btn-secondary", () => openPrefixGamePicker(entry, rel)));
+      if (entry.protected) {
+        body.appendChild(note("🔒 PocketScope protects this folder: Steam or Decky need it, so it can't be renamed or deleted here."));
+        return;
       }
 
       const renameBtn = document.createElement("button");
@@ -297,7 +312,7 @@
       delBtn.type = "button";
       delBtn.className = "btn-danger";
       delBtn.textContent = "Delete";
-      delBtn.addEventListener("click", () => openDeleteConfirm(entry.name, rel, entry.is_dir));
+      delBtn.addEventListener("click", () => openDeleteConfirm(entry.name, rel, entry.is_dir, fsState.root));
 
       body.append(renameBtn, delBtn);
     });
@@ -337,35 +352,79 @@
     });
   }
 
-  function openDeleteConfirm(name, rel, isDir) {
+  // Delete: to the Trash by default (Undo for ~10 s); permanent on request
+  // or when the drive can't hold a trash folder (``can_trash: false``).
+  function openDeleteConfirm(name, rel, isDir, root, noTrashReason) {
+    const what = isDir ? "the folder and everything inside it" : "the file";
     openSheet(`Delete ${name}?`, (body) => {
-      const note = document.createElement("p");
-      note.className = "card-meta";
-      note.textContent = isDir
-        ? "This permanently deletes the folder and everything inside it."
-        : "This permanently deletes the file from the console.";
-
-      const confirmBtn = document.createElement("button");
-      confirmBtn.type = "button";
-      confirmBtn.className = "btn-danger";
-      confirmBtn.textContent = "Confirm Delete";
-      confirmBtn.addEventListener("click", async () => {
+      const msg = el("div", "fs-meta");
+      async function doDelete(permanent, btn) {
+        btn.disabled = true;
         try {
-          await apiJson("/api/fs/delete", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ root: fsState.root, path: rel }),
-          });
+          const res = await postJson("/api/fs/delete", { root, path: rel, permanent });
           closeSheet();
           await loadDir(fsState.root, fsState.path);
+          if (!permanent && res.trash_id) showUndoToast(`Moved “${name}” to the Trash`, res.trash_id);
         } catch (err) {
-          showFsError(err.message);
-          closeSheet();
+          if (!permanent && err.data && err.data.can_trash === false) {
+            openDeleteConfirm(name, rel, isDir, root, err.message);
+            return;
+          }
+          btn.disabled = false;
+          setNote(msg, err.message, true);
         }
-      });
-
-      body.append(note, confirmBtn);
+      }
+      if (noTrashReason) {
+        const perm = button("Delete permanently", "btn-danger", () => doDelete(true, perm));
+        body.append(
+          el("p", "card-meta", `${noTrashReason}.`),
+          el("p", "card-meta", `This permanently deletes ${what}; it can't be undone.`),
+          perm,
+          msg
+        );
+        return;
+      }
+      const trash = button("Move to Trash", "btn-primary", () => doDelete(false, trash));
+      const perm = button("Delete permanently", "btn-danger", () => doDelete(true, perm));
+      body.append(
+        el("p", "card-meta", `Moves ${what} to the Trash: you can undo it, and Desktop Mode's file manager can restore it.`),
+        trash,
+        el("p", "card-meta", "Trash keeps the space in use; delete permanently to free space."),
+        perm,
+        msg
+      );
     });
+  }
+
+  const undoToast = { el: null, timer: 0 };
+  function hideUndoToast() {
+    if (undoToast.el) undoToast.el.remove();
+    undoToast.el = null;
+    window.clearTimeout(undoToast.timer);
+  }
+
+  function showUndoToast(text, trashId) {
+    hideUndoToast();
+    const t = el("div", "toast");
+    t.setAttribute("role", "status");
+    const label = el("span", "toast-text", text);
+    const undo = button("Undo", "toast-btn", async () => {
+      undo.disabled = true;
+      try {
+        const res = await postJson("/api/fs/restore", { trash_id: trashId });
+        hideUndoToast();
+        if (fsState.loaded && res.root === fsState.root) await loadDir(fsState.root, fsState.path);
+      } catch (err) {
+        label.textContent = err.message;
+        undo.hidden = true;
+        window.clearTimeout(undoToast.timer);
+        undoToast.timer = window.setTimeout(hideUndoToast, 4000);
+      }
+    });
+    t.append(label, undo);
+    document.body.appendChild(t);
+    undoToast.el = t;
+    undoToast.timer = window.setTimeout(hideUndoToast, 10000);
   }
 
   async function startExtract(rel, mode) {
@@ -633,7 +692,7 @@
       actions.appendChild(jobAction("Cancel", "btn-danger", `/api/jobs/${jid}/cancel`));
     }
     if (job.kind === "steam_install" && !active && INSTALL_PENDING.has(meta.stage)) {
-      actions.appendChild(jobButton("Choose game .exe", "btn-primary", () => openInstallFinishSheet(job)));
+      actions.appendChild(jobButton("Pick the game file", "btn-primary", () => openInstallFinishSheet(job)));
       actions.appendChild(jobButton("Abort", "btn-danger", () => openInstallAbortSheet(job)));
     }
     if (job.kind === "steam_install" && meta.stage === "finished" && meta.appid) {
@@ -699,8 +758,36 @@
     window.setTimeout(() => note.remove(), info ? 9000 : 4000);
   }
 
+  // "Needs you": a slim bar under the top bar, on every tab, while a game
+  // installer runs or waits for the game file to be picked.
+  const needsBanner = document.getElementById("needs-banner");
+  function renderNeedsBanner(jobs) {
+    const pending = jobs.filter((j) => j.kind === "steam_install" && INSTALL_PENDING.has((j.meta || {}).stage));
+    // Waiting for the user beats "still running".
+    const waiting = (j) => (j.meta || {}).stage === "pick_exe" || !ACTIVE.has(j.status);
+    const job = pending.find(waiting) || pending[0];
+    if (!job) {
+      needsBanner.hidden = true;
+      needsBanner.onclick = null;
+      return;
+    }
+    const name = (job.meta || {}).name || job.title;
+    if (waiting(job)) {
+      const what = (job.meta || {}).stage === "pick_exe" ? "the installer finished" : "the installer stopped";
+      needsBanner.textContent = `${name}: ${what}. Pick the game file →`;
+      needsBanner.classList.add("needs-act");
+      needsBanner.onclick = () => openInstallFinishSheet(jobsState.jobs.get(job.id) || job);
+    } else {
+      needsBanner.textContent = `${name}: the installer is running on the PC`;
+      needsBanner.classList.remove("needs-act");
+      needsBanner.onclick = openJobs;
+    }
+    needsBanner.hidden = false;
+  }
+
   function renderJobs() {
     const jobs = sortedJobs();
+    renderNeedsBanner(jobs);
     // Mark finished jobs seen first, so an open drawer clears the red pill now.
     if (jobsState.open) for (const job of jobs) if (!ACTIVE.has(job.status)) jobsState.seen.add(job.id);
     renderJobsPill(jobs);
@@ -880,7 +967,7 @@
     let inspected = null;
     const consoleTorrent = opts.consoleTorrent || null;
 
-    openSheet(consoleTorrent ? `Download ${consoleTorrent.name}` : "Download", (body) => {
+    openSheet(consoleTorrent ? `Download ${consoleTorrent.name}` : "Get a file from a link or torrent", (body) => {
       const seg = el("div", "seg");
       const segBtns = new Map();
       if (!consoleTorrent) {
@@ -1161,11 +1248,54 @@
         const sgdbKey = textInput(st.steamgriddb_api_key_set ? "Key saved (type a new one to replace it)" : "Paste your API key", "password");
         const sgdbClear = checkRow("Remove the saved key", false);
         sgdbClear.lab.hidden = !st.steamgriddb_api_key_set;
+        const hidden = checkRow("Show hidden files (for experts)", st.show_hidden_files);
+        const hiddenNote = note("Hidden files are the system's own settings and caches (names that start with a dot).");
+        const trashInfo = note("Trash: checking size…");
+        const emptyBtn = button("Empty trash", "btn-secondary", () => {
+          if (emptyBtn.dataset.confirm !== "1") {
+            emptyBtn.dataset.confirm = "1";
+            emptyBtn.className = "btn-danger";
+            emptyBtn.textContent = "Tap again: delete everything in the Trash for good";
+            return;
+          }
+          emptyBtn.disabled = true;
+          void (async () => {
+            try {
+              const r = await postJson("/api/fs/trash/empty", {});
+              setNote(trashInfo, r.errors ? `Emptied, but ${r.errors} item(s) could not be removed.` : "Trash emptied.");
+            } catch (e) {
+              setNote(trashInfo, e.message, true);
+            }
+            emptyBtn.dataset.confirm = "";
+            emptyBtn.className = "btn-secondary";
+            emptyBtn.textContent = "Empty trash";
+            void refreshTrash(false);
+          })();
+        });
+        emptyBtn.disabled = true;
+        const guard = sheetGuard();
+        async function refreshTrash(setText = true) {
+          try {
+            const t = await apiJson("/api/fs/trash");
+            if (!guard()) return;
+            if (setText) {
+              setNote(
+                trashInfo,
+                t.items ? `Trash: ${t.items} item${t.items === 1 ? "" : "s"}, ${formatBytes(t.size)} in use.` : "Trash is empty."
+              );
+            }
+            emptyBtn.disabled = !t.items;
+          } catch (e) {
+            if (guard()) setNote(trashInfo, e.message, true);
+          }
+        }
+        void refreshTrash();
         const msg = el("div", "fs-meta");
         const save = button("Save", "btn-primary", async () => {
           save.disabled = true;
           msg.textContent = "";
           const payload = {
+            show_hidden_files: hidden.box.checked,
             inhibit_sleep: inhibit.box.checked,
             allow_seeding: seed.box.checked,
             speed_limit_kbps: Number(speed.value) || 0,
@@ -1187,12 +1317,21 @@
             sgdbClear.lab.hidden = !set;
             steamState.status = null;
             msg.textContent = "Saved.";
+            if (Boolean(st.show_hidden_files) !== hidden.box.checked) {
+              st.show_hidden_files = hidden.box.checked;
+              if (fsState.loaded) void loadDir(fsState.root, fsState.path);
+            }
           } catch (e) {
             msg.textContent = e.message;
           }
           save.disabled = false;
         });
         body.append(
+          el("div", "card-kicker", "Files"),
+          hidden.lab,
+          hiddenNote,
+          trashInfo,
+          emptyBtn,
           el("div", "card-kicker", "Jobs"),
           inhibit.lab,
           el("div", "card-kicker", "Downloads"),
@@ -1546,9 +1685,12 @@
           syncGo();
         }
 
+        // Detected installers start ticked, unless the user set the box.
+        let installerTouched = false;
         function refresh() {
           const c = cands[sel];
           const win = c.kind === "windows";
+          if (!installerTouched) installer.box.checked = win && Boolean(c.installer);
           protonField.hidden = !win;
           installer.lab.hidden = !win;
           moveAppimage.lab.hidden = win || !/\.appimage$/i.test(c.name);
@@ -1557,13 +1699,16 @@
             win && c.installer && !installer.box.checked
               ? "This looks like an installer: tick the box above to install the game first."
               : win && installer.box.checked
-                ? "Steam runs it with Proton; finish it on the console, then pick the game's .exe in Jobs."
+                ? "Steam runs it with Proton; finish it on the console, then pick the game file (a banner shows when it's time)."
                 : "";
           go.textContent = win && installer.box.checked ? "Start the installer" : "Add to Steam";
           syncGo();
           if (win) void loadTools();
         }
-        installer.box.addEventListener("change", refresh);
+        installer.box.addEventListener("change", () => {
+          installerTouched = true;
+          refresh();
+        });
 
         go.addEventListener("click", async () => {
           const c = cands[sel];
@@ -1584,7 +1729,7 @@
               if (!alive()) return;
               closeSheet();
               openJobs();
-              showJobsToast("Finish the installer on the console (the Input tab's trackpad helps), then tap “Choose game .exe”.", true);
+              showJobsToast("Finish the installer on the console (the Input tab's trackpad helps), then tap “Pick the game file”.", true);
               return;
             }
             payload.move_appimage = moveAppimage.box.checked;
@@ -1630,13 +1775,13 @@
     openSheet(`Finish ${meta.name || job.title}`, (body) => {
       const alive = sheetGuard();
       let scanSeq = 0;
-      const status = note("Looking for new .exe files in the prefix…");
+      const status = note("Looking for the game files the installer added…");
       const list = el("div");
       const msg = note("");
-      const finish = button("Use this .exe", "btn-primary");
+      const finish = button("Use this file", "btn-primary");
       finish.disabled = true;
       const other = button("Look in another folder", "btn-secondary");
-      const openPfx = button("Open the prefix in Files", "btn-secondary");
+      const openPfx = button("Open the game's Windows files (C: drive)", "btn-secondary");
       openPfx.hidden = true;
       body.append(status, list, finish, other, openPfx, msg);
       let cands = [];
@@ -1749,7 +1894,7 @@
   }
 
   function openRunInPrefixPicker(sc) {
-    openSheet(`Run an .exe in ${sc.name}`, (body) => {
+    openSheet(`Run a patch or redistributable in ${sc.name}`, (body) => {
       const alive = sheetGuard();
       const msg = note("Loading folders…");
       body.append(el("p", "card-meta", "Pick a patch, mod installer or redistributable. It runs with the game's Proton and prefix; the game's shortcut stays as it is."), msg);
@@ -1775,45 +1920,6 @@
     });
   }
 
-  function openPrefixGamePicker(entry, rel) {
-    const loc = { root: fsState.root, path: rel };
-    openSheet(`Run ${entry.name} in…`, (body) => {
-      const alive = sheetGuard();
-      let busy = false;
-      const q = textInput("Search games");
-      const list = el("div", "dl-picker-list st-list");
-      const msg = note("Loading games with a Proton prefix…");
-      body.append(q, msg, list);
-      let all = [];
-      const render = () => {
-        const term = q.value.trim().toLowerCase();
-        list.replaceChildren();
-        for (const s of all.filter((x) => !term || x.name.toLowerCase().includes(term)).slice(0, 200)) {
-          list.appendChild(
-            button(s.name, "dl-folder", async () => {
-              if (busy) return;
-              busy = true;
-              setNote(msg, `Starting ${entry.name} in ${s.name}…`);
-              if (!(await startRunInPrefix(s.appid, loc, msg, alive))) busy = false;
-            })
-          );
-        }
-      };
-      q.addEventListener("input", render);
-      void (async () => {
-        try {
-          const data = await apiJson("/api/steam/shortcuts");
-          if (!alive()) return;
-          all = (data.shortcuts || []).filter((s) => s.has_prefix);
-          setNote(msg, all.length ? "Pick the game whose prefix it should run in:" : "No non-Steam game has a Proton prefix yet.");
-          render();
-        } catch (e) {
-          setNote(msg, e.message, true);
-        }
-      })();
-    });
-  }
-
   function openShortcutSheet(sc) {
     openSheet(sc.name || "Shortcut", (body) => {
       const alive = sheetGuard();
@@ -1830,8 +1936,15 @@
         if (!alive()) return;
         info.className = "fs-meta st-path";
         info.textContent = [d.exe, d.compat_tool_name ? `Proton: ${d.compat_tool_name}` : "Native (no Proton)"].filter(Boolean).join(" · ");
-        if (d.prefix) body.appendChild(button("Open the prefix (drive_c) in Files", "btn-secondary", () => openInFiles(d.prefix.root, d.prefix.path)));
-        if (d.compat_tool && d.has_prefix) body.appendChild(button("Run an .exe in this prefix…", "btn-secondary", () => openRunInPrefixPicker(d)));
+        if (d.prefix) body.appendChild(button("Open the game's Windows files (C: drive)", "btn-secondary", () => openInFiles(d.prefix.root, d.prefix.path)));
+        if (d.compat_tool && d.has_prefix) {
+          const adv = el("details", "st-advanced");
+          adv.append(
+            el("summary", "", "Advanced"),
+            button("Run a patch or redistributable…", "btn-secondary", () => openRunInPrefixPicker(d))
+          );
+          body.appendChild(adv);
+        }
         const art = await artworkOrHint(d.appid, d.name);
         if (alive()) body.appendChild(art);
       })();
@@ -1850,7 +1963,7 @@
         const term = q.value.trim().toLowerCase();
         list.replaceChildren();
         for (const s of all.filter((x) => !term || x.name.toLowerCase().includes(term)).slice(0, 300)) {
-          list.appendChild(button(`${s.name}${s.has_prefix ? "  · prefix" : ""}`, "dl-folder", () => openShortcutSheet(s)));
+          list.appendChild(button(s.name, "dl-folder", () => openShortcutSheet(s)));
         }
       };
       q.addEventListener("input", render);
@@ -2827,5 +2940,6 @@
   });
 
   void loadStatus();
+  void loadJobs(); // the "Needs you" banner shows right after a reload
   connectWs();
 })();

@@ -7,9 +7,13 @@ import pwd
 import re
 import secrets
 import shutil
+import stat as stat_mod
+import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+from urllib.parse import quote
 
 from .auth import SettingsStore
 
@@ -34,10 +38,107 @@ _SLUG_RE = re.compile(r"[^a-z0-9]+")
 class FileError(Exception):
     """HTTP-mapped file operation error."""
 
-    def __init__(self, status: int, message: str) -> None:
+    def __init__(self, status: int, message: str, extra: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.status = status
         self.message = message
+        self.extra = dict(extra or {})
+
+    def payload(self) -> dict[str, Any]:
+        """JSON body for the HTTP error (``error`` + structured extras)."""
+        return {"error": self.message, **self.extra}
+
+
+PROTECTED_MESSAGE = "PocketScope protects this folder: Steam or Decky need it"
+_TRASH_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+_LIBRARY_PATH_RE = re.compile(r'"path"\s+"((?:[^"\\]|\\.)*)"')
+
+
+def _real(path: str | os.PathLike[str]) -> str | None:
+    try:
+        return os.path.realpath(path)
+    except OSError:
+        return None
+
+
+def _mount_points() -> list[str]:
+    """Mount points from ``/proc/self/mounts`` (octal escapes decoded)."""
+    out: list[str] = []
+    try:
+        with open("/proc/self/mounts", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                fields = line.split()
+                if len(fields) >= 2:
+                    out.append(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[1]))
+    except OSError:
+        pass
+    return out
+
+
+def steam_library_paths(steam_root: Path) -> list[Path]:
+    """Library folders listed in Steam's ``libraryfolders.vdf`` (steamapps/,
+    falling back to config/), always including ``steam_root`` itself."""
+    libs: list[Path] = [steam_root]
+    for vdf in (steam_root / "steamapps" / "libraryfolders.vdf", steam_root / "config" / "libraryfolders.vdf"):
+        try:
+            text = vdf.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for raw in _LIBRARY_PATH_RE.findall(text):
+            val = re.sub(r"\\(.)", r"\1", raw)
+            if val:
+                libs.append(Path(val))
+        break
+    return libs
+
+
+def protected_paths(home: Path, extra_mounts: list[str] | None = None) -> set[str]:
+    """Resolved real paths PocketScope never renames or deletes (nor any of
+    their ancestors): Decky, Steam and its libraries, Flatpak, config, SSH and
+    the Trash folders. Only paths that exist are returned. ``home`` is passed
+    in so tests never read the real home's Steam files."""
+    home = Path(home)
+    uid = os.getuid()
+    cands: list[Path] = [
+        home / "homebrew",
+        home / ".steam",
+        home / ".var" / "app",
+        home / ".local" / "share" / "flatpak",
+        home / ".config",
+        home / ".ssh",
+        home / ".local" / "share" / "Trash",
+    ]
+    steam_roots: list[Path] = []
+    for cand in (
+        home / ".local" / "share" / "Steam",
+        home / ".steam" / "steam",
+        home / ".steam" / "root",
+        home / ".var" / "app" / "com.valvesoftware.Steam" / ".local" / "share" / "Steam",
+    ):
+        real = _real(cand)
+        if real and os.path.isdir(real) and Path(real) not in steam_roots:
+            steam_roots.append(Path(real))
+    for steam in steam_roots:
+        cands += [steam, steam / "userdata", steam / "config"]
+        for lib in steam_library_paths(steam):
+            cands += [lib / "steamapps", lib / "steamapps" / "common", lib / "steamapps" / "compatdata"]
+    for mount in [*(extra_mounts or []), *_mount_points()]:
+        cands += [Path(mount) / f".Trash-{uid}", Path(mount) / ".Trash"]
+    out: set[str] = set()
+    for cand in cands:
+        if os.path.lexists(cand):
+            real = _real(cand)
+            if real:
+                out.add(real)
+    return out
+
+
+def is_protected(real_path: str, protected: set[str]) -> bool:
+    """True when ``real_path`` is a protected path or an ancestor of one."""
+    if real_path in protected:
+        return True
+    prefix = real_path.rstrip("/") + "/"
+    return any(p.startswith(prefix) for p in protected)
 
 
 @dataclass(frozen=True)
@@ -141,10 +242,41 @@ class FileManager:
         settings: SettingsStore | None = None,
         roots: list[FileRoot] | None = None,
         min_free_bytes: int = 256 * 1024 * 1024,
+        home: Path | None = None,
     ) -> None:
         self.settings = settings
         self._explicit_roots = roots
         self.min_free_bytes = min_free_bytes
+        # With explicit roots (tests, demo screenshots) the first root stands
+        # in for home, so protected folders and the Trash never touch the
+        # real home of the machine running the tests.
+        self.home = Path(home) if home is not None else (Path(roots[0].path) if roots else Path.home())
+        self.uid = os.getuid()
+        self._trash_ids: OrderedDict[str, tuple[str, str, str]] = OrderedDict()
+        # Hooks for tests (other filesystems are hard to fake otherwise).
+        self._st_dev: Callable[[str], int] = lambda p: os.stat(p).st_dev
+        self._ismount: Callable[[str], bool] = os.path.ismount
+
+    @property
+    def show_hidden(self) -> bool:
+        return bool(self.settings and self.settings.data.get("show_hidden_files"))
+
+    def protected(self) -> set[str]:
+        """Real paths that may not be renamed or deleted (see ``protected_paths``)."""
+        roots: list[str] = []
+        for root in self.current_roots():
+            real = _real(root.path)
+            if real:
+                roots.append(real)
+        mounts = [m for m in _mount_points() if any(m == r or m.startswith(r.rstrip("/") + "/") for r in roots)]
+        return protected_paths(self.home, extra_mounts=roots + mounts)
+
+    def _check_not_protected(self, target: Path, protected: set[str] | None = None) -> None:
+        if target.is_symlink():
+            return  # removing or renaming a link never touches its target
+        real = _real(target)
+        if real and is_protected(real, protected if protected is not None else self.protected()):
+            raise FileError(403, PROTECTED_MESSAGE)
 
     def current_roots(self) -> list[FileRoot]:
         if self._explicit_roots is not None:
@@ -296,11 +428,15 @@ class FileManager:
             raise FileError(400, "Path is not a directory")
 
         entries: list[dict[str, Any]] = []
+        show_hidden = self.show_hidden
+        protected = self.protected()
         try:
             with os.scandir(target) as it:
                 for entry in it:
                     if entry.name.startswith(".pocketscope-"):
                         continue  # PocketScope's own staging / partial downloads
+                    if entry.name.startswith(".") and not show_hidden:
+                        continue
                     try:
                         st = entry.stat(follow_symlinks=False)
                         is_link = entry.is_symlink()
@@ -330,6 +466,8 @@ class FileManager:
                             "is_torrent": (not is_dir) and entry.name.lower().endswith(".torrent"),
                             "size": size,
                             "mtime": mtime,
+                            "protected": (not is_link)
+                            and is_protected(os.path.join(str(target), entry.name), protected),
                         }
                     )
         except OSError as exc:
@@ -369,6 +507,7 @@ class FileManager:
             raise FileError(400, "Cannot rename root directory")
         if not (src.exists() or src.is_symlink()):
             raise FileError(404, "Source path not found")
+        self._check_not_protected(src)
         dest = src.parent / clean_new
         if dest.exists() or dest.is_symlink():
             raise FileError(409, f"Already exists: {clean_new}")
@@ -380,13 +519,17 @@ class FileManager:
         parts[-1] = clean_new
         return {"ok": True, "path": "/".join(parts)}
 
-    def delete(self, root_id: str, rel_path: str) -> dict[str, Any]:
-        """Delete a file, symlink, or directory inside root_id."""
+    def delete(self, root_id: str, rel_path: str, permanent: bool = False) -> dict[str, Any]:
+        """Delete a file, symlink, or directory inside root_id: into the Trash
+        unless ``permanent`` (then gone for good)."""
         root_real, target = self.resolve_safe_path(root_id, rel_path, follow_final_symlink=False)
         if target == root_real:
             raise FileError(400, "Cannot delete root directory")
         if not (target.exists() or target.is_symlink()):
             raise FileError(404, "Path not found")
+        self._check_not_protected(target)
+        if not permanent:
+            return self.trash(target)
         try:
             if target.is_symlink() or not target.is_dir():
                 os.unlink(target)
@@ -395,6 +538,249 @@ class FileManager:
         except OSError as exc:
             raise FileError(500, f"Delete failed: {exc}") from exc
         return {"ok": True}
+
+    # ------------------------------------------------------------- trash
+    # freedesktop.org Trash spec: the home trash for the home filesystem,
+    # ``<mount>/.Trash-<uid>`` on other filesystems, so Desktop Mode's file
+    # manager shows (and can restore) what PocketScope trashed.
+
+    def _home_trash(self) -> Path:
+        return self.home / ".local" / "share" / "Trash"
+
+    def _mount_of(self, path: str) -> str:
+        cur = path
+        while not self._ismount(cur):
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+        return cur
+
+    def _trash_dirs(self) -> list[tuple[Path, str | None]]:
+        """Every trash PocketScope can see: (trash dir, mount point or None
+        for the home trash)."""
+        out: list[tuple[Path, str | None]] = [(self._home_trash(), None)]
+        seen = {_real(self._home_trash())}
+        mounts: set[str] = set()
+        for root in self.current_roots():
+            real = _real(root.path)
+            if not real:
+                continue
+            mounts.add(self._mount_of(real))
+            for m in _mount_points():
+                if m.startswith(real.rstrip("/") + "/"):
+                    mounts.add(m)
+        for mount in sorted(mounts):
+            cand = Path(mount) / f".Trash-{self.uid}"
+            real = _real(cand)
+            if real in seen or not cand.is_dir() or cand.is_symlink():
+                continue
+            seen.add(real)
+            out.append((cand, mount))
+        return out
+
+    def _in_trash(self, real_parent: str) -> bool:
+        for trash, _ in self._trash_dirs():
+            t = _real(trash)
+            if t and (real_parent == t or real_parent.startswith(t.rstrip("/") + "/")):
+                return True
+        parts = Path(real_parent).parts
+        return any(p == ".Trash" or p.startswith(".Trash-") for p in parts)
+
+    def _trash_for(self, target: Path) -> tuple[Path, str | None]:
+        """The trash folder for ``target`` (created if needed)."""
+        parent_real = _real(target.parent) or str(target.parent)
+        try:
+            same_fs = self._st_dev(parent_real) == self._st_dev(str(self.home))
+        except OSError as exc:
+            raise FileError(500, f"Cannot inspect the drive: {exc}") from exc
+        no_trash = {"can_trash": False}
+        if same_fs:
+            trash, mount = self._home_trash(), None
+            try:
+                for sub in ("files", "info"):
+                    (trash / sub).mkdir(parents=True, exist_ok=True, mode=0o700)
+            except OSError as exc:
+                raise FileError(409, f"No trash folder here ({exc.strerror}): delete permanently instead", no_trash) from exc
+            return trash, mount
+        mount = self._mount_of(parent_real)
+        trash = Path(mount) / f".Trash-{self.uid}"
+        try:
+            if trash.is_symlink() or (trash.exists() and not trash.is_dir()):
+                raise FileError(409, "This drive's trash folder is not usable: delete permanently instead", no_trash)
+            if not trash.exists():
+                os.mkdir(trash, 0o700)
+                try:
+                    os.chmod(trash, 0o700)
+                except OSError:
+                    pass  # FAT32 / exFAT SD cards: no Unix modes (EPERM / ENOTSUP)
+            elif os.stat(trash).st_uid != self.uid:
+                raise FileError(409, "This drive's trash folder belongs to someone else: delete permanently instead", no_trash)
+            for sub in ("files", "info"):
+                p = trash / sub
+                if not p.is_dir():
+                    os.mkdir(p, 0o700)
+            if not os.access(trash / "files", os.W_OK) or not os.access(trash / "info", os.W_OK):
+                raise PermissionError(13, "Permission denied")
+        except FileError:
+            raise
+        except OSError as exc:
+            raise FileError(
+                409, f"This drive can't hold a trash folder ({exc.strerror}): delete permanently instead", no_trash
+            ) from exc
+        return trash, mount
+
+    def trash(self, target: Path) -> dict[str, Any]:
+        """Move ``target`` (not followed if it is a link) into the trash."""
+        parent_real = _real(target.parent) or str(target.parent)
+        if self._in_trash(parent_real):
+            raise FileError(400, "This is already in the trash: delete it permanently instead")
+        trash, mount = self._trash_for(target)
+        orig = os.path.join(parent_real, target.name)
+        rec = os.path.relpath(orig, mount) if mount else orig
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+        body = f"[Trash Info]\nPath={quote(rec, safe='/')}\nDeletionDate={stamp}\n".encode()
+        files_dir, info_dir = trash / "files", trash / "info"
+        name = ""
+        for i in range(1, 1000):
+            cand = target.name if i == 1 else f"{target.name}.{i}"
+            info_path = info_dir / f"{cand}.trashinfo"
+            try:
+                fd = os.open(info_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                raise FileError(409, f"Cannot write to the trash ({exc.strerror}): delete permanently instead",
+                                {"can_trash": False}) from exc
+            if os.path.lexists(files_dir / cand):
+                os.close(fd)
+                os.unlink(info_path)
+                continue
+            try:
+                os.write(fd, body)
+            finally:
+                os.close(fd)
+            name = cand
+            break
+        if not name:
+            raise FileError(409, "Too many items with this name in the trash")
+        try:
+            os.rename(target, files_dir / name)
+        except OSError as exc:
+            try:
+                os.unlink(info_dir / f"{name}.trashinfo")
+            except OSError:
+                pass
+            raise FileError(500, f"Move to trash failed: {exc.strerror}") from exc
+        trash_id = secrets.token_urlsafe(12)
+        self._trash_ids[trash_id] = (str(trash), name, orig)
+        while len(self._trash_ids) > 500:
+            self._trash_ids.popitem(last=False)
+        return {"ok": True, "trash_id": trash_id, "name": target.name}
+
+    def restore(self, trash_id: str) -> dict[str, Any]:
+        """Move a just-trashed item back (the id is opaque and server-side)."""
+        tid = str(trash_id or "")
+        if not _TRASH_ID_RE.match(tid):
+            raise FileError(400, "Invalid trash id")
+        entry = self._trash_ids.get(tid)
+        if entry is None:
+            raise FileError(404, "Nothing to undo (too old, or already restored)")
+        trash, name, orig = entry
+        src = Path(trash) / "files" / name
+        dest = Path(orig)
+        if not os.path.lexists(src):
+            self._trash_ids.pop(tid, None)
+            raise FileError(404, "It is no longer in the trash")
+        where = self.locate(dest.parent)
+        if where is None:
+            raise FileError(403, "The original folder is outside PocketScope's folders")
+        parent_real = _real(dest.parent)
+        if not parent_real or not os.path.isdir(parent_real):
+            raise FileError(409, "The original folder is gone")
+        dest = Path(parent_real) / dest.name
+        if dest.exists() or dest.is_symlink():
+            raise FileError(409, f"Already exists: {dest.name}")
+        try:
+            os.rename(src, dest)
+        except OSError as exc:
+            raise FileError(500, f"Restore failed: {exc.strerror}") from exc
+        try:
+            os.unlink(Path(trash) / "info" / f"{name}.trashinfo")
+        except OSError:
+            pass
+        self._trash_ids.pop(tid, None)
+        root_id, rel_parent = where
+        return {"ok": True, "root": root_id, "path": "/".join(p for p in (rel_parent, dest.name) if p)}
+
+    @staticmethod
+    def _tree_size(path: Path) -> int:
+        """Bytes under ``path`` without following any symlink."""
+        total = 0
+        stack = [str(path)]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        try:
+                            st = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if stat_mod.S_ISDIR(st.st_mode):
+                            stack.append(entry.path)
+                        else:
+                            total += int(st.st_blocks) * 512 if st.st_blocks else int(st.st_size)
+            except OSError:
+                continue
+        return total
+
+    def trash_info(self) -> dict[str, Any]:
+        """Size and item count of every visible trash (blocking: run in a thread)."""
+        size = 0
+        items = 0
+        for trash, _ in self._trash_dirs():
+            files = trash / "files"
+            if not files.is_dir():
+                continue
+            size += self._tree_size(files)
+            try:
+                items += sum(1 for _ in os.scandir(files))
+            except OSError:
+                pass
+        return {"size": size, "items": items}
+
+    def empty_trash(self) -> dict[str, Any]:
+        """Permanently delete everything in every visible trash (blocking)."""
+        removed = 0
+        errors = 0
+        for trash, _ in self._trash_dirs():
+            for sub in ("files", "info"):
+                d = trash / sub
+                if not d.is_dir() or d.is_symlink():
+                    continue
+                try:
+                    entries = list(os.scandir(d))
+                except OSError:
+                    errors += 1
+                    continue
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            shutil.rmtree(entry.path)
+                        else:
+                            os.unlink(entry.path)
+                        if sub == "files":
+                            removed += 1
+                    except OSError:
+                        errors += 1
+            # A spec-aware file manager's size cache; stale once emptied.
+            try:
+                os.unlink(trash / "directorysizes")
+            except OSError:
+                pass
+        self._trash_ids.clear()
+        return {"ok": True, "removed": removed, "errors": errors}
 
     async def save_upload_part(self, target_dir: Path, filename: str, field: Any) -> dict[str, Any]:
         """Stream a multipart file field into a sibling .part file, then replace atomically."""

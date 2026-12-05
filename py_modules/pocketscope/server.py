@@ -181,6 +181,9 @@ class PocketScopeServer:
         app.router.add_post("/api/fs/mkdir", self._handle_fs_mkdir)
         app.router.add_post("/api/fs/rename", self._handle_fs_rename)
         app.router.add_post("/api/fs/delete", self._handle_fs_delete)
+        app.router.add_post("/api/fs/restore", self._handle_fs_restore)
+        app.router.add_get("/api/fs/trash", self._handle_fs_trash)
+        app.router.add_post("/api/fs/trash/empty", self._handle_fs_trash_empty)
         app.router.add_post("/api/fs/extract", self._handle_fs_extract)
         app.router.add_get("/api/fs/jobs/{job_id}", self._handle_fs_job)
         app.router.add_get("/api/jobs", self._handle_jobs_list)
@@ -473,7 +476,7 @@ class PocketScopeServer:
             )
             return web.json_response(res, headers={"Cache-Control": "no-store"})
         except FileError as exc:
-            return web.json_response({"error": exc.message}, status=exc.status)
+            return web.json_response(exc.payload(), status=exc.status)
 
     async def _handle_fs_delete(self, request: web.Request) -> web.StreamResponse:
         try:
@@ -481,10 +484,28 @@ class PocketScopeServer:
             res = self.files.delete(
                 str(body.get("root", "")),
                 str(body.get("path", "")),
+                permanent=body.get("permanent") is True,
             )
             return web.json_response(res, headers={"Cache-Control": "no-store"})
         except FileError as exc:
-            return web.json_response({"error": exc.message}, status=exc.status)
+            return web.json_response(exc.payload(), status=exc.status)
+
+    async def _handle_fs_restore(self, request: web.Request) -> web.StreamResponse:
+        try:
+            body = await self._read_json_body(request)
+            res = self.files.restore(str(body.get("trash_id", "")))
+            return web.json_response(res, headers={"Cache-Control": "no-store"})
+        except FileError as exc:
+            return web.json_response(exc.payload(), status=exc.status)
+
+    async def _handle_fs_trash(self, _request: web.Request) -> web.StreamResponse:
+        # Walking a trashed 50 GB game takes a while: never on the event loop.
+        info = await asyncio.to_thread(self.files.trash_info)
+        return web.json_response(info, headers={"Cache-Control": "no-store"})
+
+    async def _handle_fs_trash_empty(self, _request: web.Request) -> web.StreamResponse:
+        res = await asyncio.to_thread(self.files.empty_trash)
+        return web.json_response(res, headers={"Cache-Control": "no-store"})
 
     async def _handle_fs_extract(self, request: web.Request) -> web.StreamResponse:
         try:

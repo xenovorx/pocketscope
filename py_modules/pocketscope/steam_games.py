@@ -126,6 +126,58 @@ def app_running(appid: int, proc_dir: str = "/proc") -> bool:
     return False
 
 
+# Separator-aware edges: ``_`` is a word character, so ``\b`` never matches
+# inside ``_1.32_`` or ``_v1.2_``.
+_L = r"(?<![^\s._\-(\[,+])"
+_R = r"(?![^\s._\-)\],+])"
+_VERSION_RE = re.compile(
+    _L + r"(?:v(?:rc|beta|alpha|b|r)?\d+(?:\.\d+)*[a-z]?|\d+(?:\.\d+)+[a-z]?)" + _R, re.I
+)
+_BUILD_RE = re.compile(_L + r"build[\s._\-]*\d+" + _R, re.I)
+_SIZE_RE = re.compile(r"\d+(?:[.,]\d+)?\s*(?:[kmgt]i?b)\b", re.I)
+_LANGS = (
+    "en|eng|de|ger|fr|fre|es|spa|it|ita|ru|rus|jp|ja|jpn|pl|pol|pt|br|cn|zh|chs|cht|ko|kr|kor|tr|nl|"
+    "sv|no|da|fi|cs|hu|ro|uk|ar|el|he|th|vi|id|multi"
+)
+_LANG_LIST_RE = re.compile(r"^\s*(?:" + _LANGS + r")(?:\s*[,/+&\s]\s*(?:" + _LANGS + r"))*\s*$", re.I)
+_TAG_WORD_RE = re.compile(
+    r"(?<![a-z0-9])(?:gog|multi\d*|repack|drm(?:[\s-]?free)?|x64|x86|win64|win32|amd64|\d+\s?-?bit|"
+    r"build|fix(?:es)?|update|dlcs?|portable|v\d)(?![a-z])",
+    re.I,
+)
+_PAREN_RE = re.compile(r"\(([^()]*)\)")
+_SCENE_RE = re.compile(r"^(?P<head>.+?)-(?P<tag>[A-Z0-9]{3,})$")
+
+
+def _tag_paren(inner: str) -> bool:
+    return bool(
+        _VERSION_RE.search(inner) or _TAG_WORD_RE.search(inner) or _SIZE_RE.search(inner) or _LANG_LIST_RE.match(inner)
+    )
+
+
+def clean_title(name: str) -> str:
+    """A game's name without release clutter: ``[FitGirl Repack]``, ``(GOG)``,
+    versions, builds and scene groups (``Hades.II.v1.0.Build.1234-RUNE`` →
+    ``Hades II``). Falls back to ``name`` when nothing would be left."""
+    orig = str(name or "")
+    s = re.sub(r"\[[^\]]*\]", " ", orig)
+    s = _PAREN_RE.sub(lambda m: " " if _tag_paren(m.group(1)) else m.group(0), s)
+    s = s.strip(" ._-")
+    m = _SCENE_RE.match(s)
+    if m and not m.group("tag").isdigit():
+        head = m.group("head")
+        # ``F-ZERO`` / ``PAC-MAN`` / ``X-COM``: an all-caps word before the
+        # dash is the title itself, not a release name.
+        if re.search(r"[a-z]", head) or re.search(r"[._]", head):
+            s = head
+    s = _BUILD_RE.sub(" ", s)
+    s = _VERSION_RE.sub(" ", s)
+    s = re.sub(r"[_.]+", " ", s)
+    s = re.sub(r"\(\s*\)", " ", s)
+    s = re.sub(r"\s+", " ", s).strip(" -+,&")
+    return s or orig.strip()
+
+
 def suggest_name(path: Path) -> str:
     """A shortcut name from a game folder or executable path."""
     p = path if path.is_dir() else path.parent
@@ -134,21 +186,25 @@ def suggest_name(path: Path) -> str:
             break
         p = p.parent
     name = p.name if path.is_dir() or p.name else path.stem
-    name = re.sub(r"[_.]+", " ", name).strip() or path.stem
+    name = clean_title(name) or re.sub(r"[_.]+", " ", name).strip() or path.stem
     return name[:MAX_NAME]
 
 
 def installer_title(filename: str) -> str:
     """A game name from an installer's file name
     (``setup_the_witcher_3_1.32_(12345).exe`` → ``The Witcher 3``)."""
-    s = Path(filename).stem
-    s = re.sub(r"\(\d+\)", " ", s)
-    s = re.sub(r"[_\-]+", " ", s)
-    s = re.sub(r"(?i)\b(setup|installer|install)\b", " ", s)
+    s = Path(filename).stem if Path(filename).suffix.lower() in {".exe", ".msi"} else str(filename)
+    s = re.sub(r"\(\d+\)", " ", s)  # GOG build ids
+    if " " not in s and "_" not in s:
+        s = s.replace("-", " ")  # ``7z2606-x64``: dashes are the only separators
+    s = re.sub(_L + r"(?:setup|installer|install)" + _R, " ", s, flags=re.I)
     s = re.sub(r"(?i)(setup|installer)$", " ", s)
-    s = re.sub(r"(?i)\bv?\d+(\.\d+)+\w*\b", " ", s)
+    s = s.strip(" ._-")
+    if not s:
+        return ""
+    s = clean_title(s)
     s = _ARCH_RE.sub(" ", s)
-    s = re.sub(r"\s+", " ", s).strip()
+    s = re.sub(r"\s+", " ", s).strip(" -")
     if s and s == s.lower():
         s = s.title()
     return s[:MAX_NAME]
@@ -925,7 +981,7 @@ class SteamGames:
                     return {}
                 if state == "not_started":
                     raise FileError(504, "The installer did not start. Remove the shortcut with Abort, or try again")
-                return {"detail": "Installer closed: choose the game's .exe", "meta": {"stage": "pick_exe"}}
+                return {"detail": "Installer closed: pick the game file", "meta": {"stage": "pick_exe"}}
 
             return self.jobs.start(
                 "steam_install",

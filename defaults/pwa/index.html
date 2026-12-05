@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
+  <div class="top-sticky">
   <header class="topbar">
     <div class="brand">
       <img src="/icon.svg" alt="" width="34" height="34" class="brand-logo">
@@ -27,6 +28,8 @@
       <button id="logout-btn" class="btn-ghost" type="button">Log out</button>
     </div>
   </header>
+  <button id="needs-banner" class="needs-banner" type="button" hidden></button>
+  </div>
 
   <main class="main">
     <section id="tab-home" class="panel active">
@@ -137,7 +140,7 @@
           </button>
           <button id="fs-download-btn" class="btn-secondary btn-with-icon" type="button">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            <span>Download</span>
+            <span>Get from link</span>
           </button>
           <button id="fs-mkdir-btn" class="btn-secondary btn-with-icon" type="button">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>
@@ -256,7 +259,7 @@
   <nav class="tabbar" aria-label="Primary">
     <button class="tab active" data-tab="home" type="button">
       <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="2"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49m11.31-2.82a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14"/></svg>
-      <span>Status</span>
+      <span>Home</span>
     </button>
     <button class="tab" data-tab="files" type="button">
       <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>

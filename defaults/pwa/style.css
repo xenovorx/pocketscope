@@ -41,11 +41,14 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-/* Sticky Top App Bar */
-.topbar {
+/* Sticky Top App Bar (+ the "Needs you" bar under it) */
+.top-sticky {
   position: sticky;
   top: 0;
   z-index: 20;
+}
+
+.topbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -54,6 +57,24 @@ body {
   background: rgba(19, 20, 26, 0.92);
   backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--border);
+}
+
+/* "Needs you": full-width bar on its own line inside the sticky top bar */
+.needs-banner {
+  display: block;
+  width: 100%;
+  padding: 8px 14px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-high);
+  color: var(--text);
+  font: 600 13px/1.35 var(--font-sans);
+  text-align: left;
+  cursor: pointer;
+}
+.needs-banner.needs-act {
+  background: var(--warn-bg);
+  color: var(--warn-text);
 }
 
 .brand {
@@ -1270,3 +1291,55 @@ button:disabled { opacity: 0.55; cursor: not-allowed; transform: none; }
 .st-art-logo .st-art { background: repeating-conic-gradient(#2a2c38 0% 25%, #1b1c24 0% 50%) 50% / 16px 16px; }
 .st-art.applied { border-color: var(--secondary); }
 .st-art:disabled { opacity: 0.6; }
+
+/* Phase 8a: protected folders, Undo toast, Advanced */
+.fs-lock {
+  display: inline-flex;
+  vertical-align: -1px;
+  margin-right: 5px;
+  color: var(--tertiary);
+}
+
+.toast {
+  position: fixed;
+  left: 12px;
+  right: 12px;
+  bottom: calc(72px + env(safe-area-inset-bottom, 0px));
+  z-index: 35;
+  max-width: 460px;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-highest);
+  color: var(--text);
+  font-size: 14px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45);
+}
+.toast-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.toast-btn {
+  flex-shrink: 0;
+  border: 0;
+  border-radius: 999px;
+  padding: 7px 14px;
+  background: var(--primary);
+  color: #1b1747;
+  font: 700 13px var(--font-sans);
+  cursor: pointer;
+}
+
+.st-advanced {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 8px 12px;
+}
+.st-advanced > summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 600;
+}
+.st-advanced[open] > summary { margin-bottom: 10px; }
