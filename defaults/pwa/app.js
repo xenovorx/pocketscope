@@ -1,14 +1,7 @@
 (() => {
   const hostLabel = document.getElementById("host-label");
   const connPill = document.getElementById("conn-pill");
-  const statusBadge = document.getElementById("status-badge");
-  const statusMsg = document.getElementById("status-message");
-  const statusPort = document.getElementById("status-port");
-  const statusClients = document.getElementById("status-clients");
-  const statusLatency = document.getElementById("status-latency");
-  const statusHeadline = document.getElementById("status-headline");
-  const statusPowerBtn = document.getElementById("status-power-btn");
-  const statusMeta = document.getElementById("status-meta");
+  const homeFoot = document.getElementById("home-foot");
   const logoutBtn = document.getElementById("logout-btn");
   const tabs = Array.from(document.querySelectorAll(".tab"));
   const panels = new Map(
@@ -35,6 +28,7 @@
   const sheetTitle = document.getElementById("fs-sheet-title");
   const sheetBody = document.getElementById("fs-sheet-body");
   const sheetClose = document.getElementById("fs-sheet-close");
+  const sheetPanel = sheetBackdrop.querySelector(".sheet");
 
   let reconnectMs = 1000;
   let ws = null;
@@ -44,6 +38,9 @@
     roots: [],
     loaded: false,
   };
+  // The Add wizard's state (see "Add wizard" below); here because opening or
+  // closing any sheet checks it.
+  const wiz = { open: false, away: false, step: "start" };
 
   function setPill(state, text) {
     connPill.className = `pill pill-${state}`;
@@ -94,6 +91,7 @@
     sheetSeq += 1;
     sheetBackdrop.hidden = true;
     sheetBody.replaceChildren();
+    if (wiz.open) wizClosed();
   }
 
   sheetClose.addEventListener("click", closeSheet);
@@ -101,11 +99,15 @@
     if (ev.target === sheetBackdrop) closeSheet();
   });
 
-  function openSheet(title, buildFn) {
+  function openSheet(title, buildFn, opts = {}) {
     // The Jobs drawer sits above sheets: close it, or a sheet opened from a
     // job card (Pick the game file, Abort, Shortcut) stays hidden behind it.
     if (jobsState.open) closeJobs();
+    // Another sheet replaces the Add wizard (it can be resumed from the
+    // banner or the job card); the wizard itself passes ``wizard: true``.
+    if (wiz.open && !opts.wizard) wizClosed();
     sheetSeq += 1;
+    sheetPanel.classList.toggle("sheet-full", Boolean(opts.full));
     sheetTitle.textContent = title;
     sheetBody.replaceChildren();
     buildFn(sheetBody);
@@ -168,6 +170,40 @@
     });
   }
 
+  // Inline SVG icons (no CDN): folder, file, archive, torrent, Windows, Linux.
+  const ICON_PATHS = {
+    dir: '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>',
+    file: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/>',
+    arc:
+      '<path d="M21 8v13H3V8"/><rect x="1" y="3" width="22" height="5" rx="1"/><line x1="10" y1="12" x2="14" y2="12"/>',
+    tor: '<path d="M12 3v12"/><polyline points="7 10 12 15 17 10"/><path d="M5 21h14"/><circle cx="12" cy="3" r="0.5"/>',
+    win:
+      '<rect x="3" y="3" width="8" height="8" rx="1"/><rect x="13" y="3" width="8" height="8" rx="1"/>' +
+      '<rect x="3" y="13" width="8" height="8" rx="1"/><rect x="13" y="13" width="8" height="8" rx="1"/>',
+    lin: '<polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>',
+  };
+  const ICON_LABEL = { dir: "Folder", file: "File", arc: "Archive", tor: "Torrent", win: "Windows program", lin: "Linux program" };
+
+  function entryKind(entry) {
+    if (entry.is_dir) return "dir";
+    if (entry.is_archive) return "arc";
+    if (entry.is_torrent) return "tor";
+    if (/\.(exe|msi|bat)$/i.test(entry.name)) return "win";
+    if (/\.(appimage|sh|x86_64|x86)$/i.test(entry.name)) return "lin";
+    return "file";
+  }
+
+  function fileIcon(kind) {
+    const span = document.createElement("span");
+    span.className = `fs-ico ${kind}`;
+    span.setAttribute("role", "img");
+    span.setAttribute("aria-label", ICON_LABEL[kind] || "File");
+    span.innerHTML =
+      '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" ' +
+      `stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON_PATHS[kind] || ICON_PATHS.file}</svg>`;
+    return span;
+  }
+
   function renderEntries(entries) {
     fsList.replaceChildren();
     if (!entries.length) {
@@ -186,15 +222,7 @@
       mainBtn.type = "button";
       mainBtn.className = "fs-row-main";
 
-      const badge = document.createElement("span");
-      badge.className = entry.is_dir
-        ? "fs-badge dir"
-        : entry.is_archive
-          ? "fs-badge arc"
-          : entry.is_torrent
-            ? "fs-badge tor"
-            : "fs-badge";
-      badge.textContent = entry.is_dir ? "DIR" : entry.is_archive ? "ARC" : entry.is_torrent ? "TOR" : "FILE";
+      const badge = fileIcon(entryKind(entry));
 
       const info = document.createElement("div");
       info.className = "fs-info";
@@ -295,7 +323,7 @@
       }
 
       if (entry.is_dir || GAME_EXT_RE.test(entry.name)) {
-        body.appendChild(button("Add to Steam", "btn-secondary", () => openAddToSteamSheet(entry, rel)));
+        body.appendChild(button("Add to Steam…", "btn-secondary", () => openWizardAt({ root: fsState.root, path: rel })));
       }
       if (entry.protected) {
         body.appendChild(note("🔒 PocketScope protects this folder: Steam or Decky need it, so it can't be renamed or deleted here."));
@@ -562,9 +590,11 @@
     }
   }
 
+  const homeJobsLabel = document.getElementById("home-jobs-label");
   function renderJobsPill(jobs) {
     const active = jobs.filter((j) => ACTIVE.has(j.status));
     updateJobsPoll(active.length);
+    homeJobsLabel.textContent = active.length ? `Jobs (${active.length})` : "Jobs";
     if (!jobs.length) {
       jobsPill.hidden = true;
       return;
@@ -691,12 +721,19 @@
     if (active) {
       actions.appendChild(jobAction("Cancel", "btn-danger", `/api/jobs/${jid}/cancel`));
     }
+    if (job.kind === "steam_install" && active && meta.stage === "installing") {
+      actions.appendChild(jobButton("Open the install", "btn-primary", () => openWizardForJob(job)));
+    }
     if (job.kind === "steam_install" && !active && INSTALL_PENDING.has(meta.stage)) {
-      actions.appendChild(jobButton("Pick the game file", "btn-primary", () => openInstallFinishSheet(job)));
+      actions.appendChild(jobButton("Pick the game file", "btn-primary", () => openWizardForJob(job)));
       actions.appendChild(jobButton("Abort", "btn-danger", () => openInstallAbortSheet(job)));
     }
     if (job.kind === "steam_install" && meta.stage === "finished" && meta.appid) {
-      actions.appendChild(jobButton("Shortcut", "btn-secondary", () => openShortcutSheet({ appid: meta.appid, name: meta.name })));
+      actions.appendChild(jobButton("Game", "btn-secondary", () => openGameSheet({ appid: meta.appid, name: meta.name })));
+    }
+    const addable = addableFromJob(job);
+    if (addable) {
+      actions.appendChild(jobButton("Add to Steam…", "btn-primary", () => openWizardAt(addable)));
     }
     if (job.root) {
       actions.appendChild(
@@ -744,6 +781,18 @@
     return { el: card, key: cardKey(job), fill, meta: metaEl };
   }
 
+  // A finished download or extraction that left one game folder or file:
+  // its card offers "Add to Steam…" (the wizard at step 1).
+  function addableFromJob(job) {
+    if (job.status !== "done" || !job.root) return null;
+    const m = job.meta || {};
+    if ((job.kind === "download" || job.kind === "torrent") && m.added) {
+      return m.added_dir || GAME_EXT_RE.test(m.added) ? { root: job.root, path: m.added } : null;
+    }
+    if (job.kind === "extract" && m.mode === "folder" && job.target) return { root: job.root, path: job.target };
+    return null;
+  }
+
   function parentPath(rel) {
     if (!rel) return "";
     const idx = rel.lastIndexOf("/");
@@ -766,21 +815,21 @@
     // Waiting for the user beats "still running".
     const waiting = (j) => (j.meta || {}).stage === "pick_exe" || !ACTIVE.has(j.status);
     const job = pending.find(waiting) || pending[0];
-    if (!job) {
+    if (!job || !wizPill.hidden) {
       needsBanner.hidden = true;
       needsBanner.onclick = null;
       return;
     }
     const name = (job.meta || {}).name || job.title;
+    // Both states open the Add wizard at that job's step (2 or 3).
+    needsBanner.onclick = () => openWizardForJob(jobsState.jobs.get(job.id) || job);
     if (waiting(job)) {
       const what = (job.meta || {}).stage === "pick_exe" ? "the installer finished" : "the installer stopped";
       needsBanner.textContent = `${name}: ${what}. Pick the game file →`;
       needsBanner.classList.add("needs-act");
-      needsBanner.onclick = () => openInstallFinishSheet(jobsState.jobs.get(job.id) || job);
     } else {
-      needsBanner.textContent = `${name}: the installer is running on the PC`;
+      needsBanner.textContent = `${name}: the installer is running on the PC →`;
       needsBanner.classList.remove("needs-act");
-      needsBanner.onclick = openJobs;
     }
     needsBanner.hidden = false;
   }
@@ -788,6 +837,7 @@
   function renderJobs() {
     const jobs = sortedJobs();
     renderNeedsBanner(jobs);
+    wizJobTick();
     // Mark finished jobs seen first, so an open drawer clears the red pill now.
     if (jobsState.open) for (const job of jobs) if (!ACTIVE.has(job.status)) jobsState.seen.add(job.id);
     renderJobsPill(jobs);
@@ -859,8 +909,10 @@
     renderJobs();
   });
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") void loadJobs();
-    else updateJobsPoll(0);
+    if (document.visibilityState === "visible") {
+      void loadJobs();
+      if (activeTab === "home") void loadLibrary(false);
+    } else updateJobsPoll(0);
   });
 
   // ---------------------------------------------------------------------
@@ -961,7 +1013,7 @@
   }
 
   function openDownloadSheet(opts = {}) {
-    const dest = { root: fsState.root, path: fsState.path, free: null };
+    const dest = opts.dest ? { ...opts.dest, free: null } : { root: fsState.root, path: fsState.path, free: null };
     let mode = opts.mode || "url";
     let torrentFile = null; // a .torrent picked on the phone
     let inspected = null;
@@ -1418,7 +1470,7 @@
       radio.addEventListener("change", () => {
         if (radio.checked) onSelect(i);
       });
-      const badge = el("span", `fs-badge ${c.kind === "windows" ? "win" : "lin"}`, c.kind === "windows" ? "WIN" : "LINUX");
+      const badge = fileIcon(c.kind === "windows" ? "win" : "lin");
       const text = el("span", "st-cand-text");
       text.append(
         el("span", "st-cand-name", c.rel || c.name),
@@ -1484,7 +1536,7 @@
     return { el: wrap, show };
   }
 
-  function artworkPanel(appid, gameName) {
+  function artworkPanel(appid, gameName, onApplied) {
     const wrap = el("div", "dl-box st-art-panel");
     const row = el("div", "dl-row");
     const q = textInput("Game name on SteamGridDB");
@@ -1498,10 +1550,12 @@
     let kindSeq = 0;
 
     async function apply(payload, msg) {
-      return postJson(`/api/steam/shortcuts/${encodeURIComponent(appid)}/artwork`, payload).catch((e) => {
+      const r = await postJson(`/api/steam/shortcuts/${encodeURIComponent(appid)}/artwork`, payload).catch((e) => {
         setNote(msg, e.message, true);
         return null;
       });
+      if (r && onApplied) onApplied();
+      return r;
     }
 
     function pick(g) {
@@ -1597,264 +1651,944 @@
     return wrap;
   }
 
-  async function artworkOrHint(appid, name) {
+  async function artworkOrHint(appid, name, onApplied) {
     try {
       const st = await steamStatus();
-      if (st.steamgriddb) return artworkPanel(appid, name);
+      if (st.steamgriddb) return artworkPanel(appid, name, onApplied);
     } catch {
       // fall through to the hint
     }
-    return note("Tip: save a SteamGridDB API key in Settings (⚙) to pick artwork here.");
+    return note("Add covers: save a free SteamGridDB key in ⚙ Settings.");
   }
 
-  function openAddToSteamSheet(entry, rel) {
-    const root = fsState.root;
-    openSheet(`Add ${entry.name} to Steam`, (body) => {
-      const alive = sheetGuard();
-      const status = note("Looking for the game's executable…");
-      body.appendChild(status);
-      void (async () => {
-        let scan;
-        let st;
-        try {
-          [scan, st] = await Promise.all([postJson("/api/steam/scan", { root, path: rel }), steamStatus(true)]);
-        } catch (e) {
-          setNote(status, e.message, true);
-          return;
-        }
-        if (!alive()) return;
-        if (!st.available) {
-          setNote(status, `Steam isn't reachable: ${st.error || "is Steam running?"}`, true);
-          return;
-        }
-        const cands = scan.candidates || [];
-        if (!cands.length) {
-          setNote(status, "No game executable (.exe, AppImage, .sh or Linux binary) found here.", true);
-          return;
-        }
-        status.remove();
-        let sel = 0;
-        const name = textInput("Name in Steam");
-        name.value = scan.name || entry.name;
-        name.autocapitalize = "words";
-        const toolSel = el("select", "select");
-        const protonField = labelled("Proton version", toolSel);
-        const installer = checkRow("Run it as a Windows installer first (setup.exe)", false);
-        const installerHint = note("");
-        const moveAppimage = checkRow("Move the AppImage to ~/AppImages", false);
-        const ldPreload = checkRow('Launch with LD_PRELOAD="" (fixes some native games on NVIDIA; the Steam overlay then stays off)', false);
-        const go = button("Add to Steam", "btn-primary");
-        const msg = note("");
-        let toolsLoaded = false;
-        let toolsReady = false;
-        let busy = false;
-        const syncGo = () => {
-          go.disabled = busy || (cands[sel].kind === "windows" && !toolsReady);
+  // ---------------------------------------------------------------------
+  // Add wizard: one step-by-step flow for a game on the PC (an installer or
+  // a game that is ready to play). Steps: start → pick → found → installing
+  // → gamefile → name → done; a ready game skips installing and gamefile.
+  // Resumable from the "Needs you" banner and the job cards.
+  // ---------------------------------------------------------------------
+  const wizPill = document.getElementById("wiz-pill");
+  const WIZ_KEYS = [
+    ["Tab", "Tab"], ["⇧ Tab", "Shift+Tab"], ["Space", "Space"], ["Enter", "Enter"], ["Esc", "Esc"],
+    ["←", "Left"], ["→", "Right"], ["↑", "Up"], ["↓", "Down"],
+  ];
+  const WIZ_STEPS = {
+    installer: { found: 1, installing: 2, gamefile: 3, name: 4, done: 5, total: 5 },
+    ready: { found: 1, name: 2, done: 3, total: 3 },
+  };
+
+  // The pill takes the "Needs you" banner's place under the top bar (away
+  // from the trackpad) while the user is off on another tab.
+  function showWizPill(on) {
+    wizPill.hidden = !on;
+    renderNeedsBanner(sortedJobs());
+  }
+
+  function wizReset(patch) {
+    Object.assign(
+      wiz,
+      {
+        step: "start",
+        source: null, // {root, path} picked or passed in
+        startDir: null, // where the picker opens
+        scan: null, // /api/steam/scan answer for source
+        sel: 0, // chosen candidate
+        mode: "", // "installer" | "ready"
+        modeTouched: false,
+        showOthers: false,
+        tool: "", // Proton version (Advanced; "" = Steam's default)
+        ldPreload: false,
+        moveAppimage: false,
+        name: "",
+        jobId: "",
+        appid: 0,
+        files: null, // install/scan answer
+        fileSel: 0,
+        exe: "",
+        art: null,
+        done: null,
+        away: false,
+        aborting: false,
+        lastJobKey: "",
+        liveEl: null,
+      },
+      patch || {}
+    );
+  }
+  wizReset();
+
+  function openWizard() {
+    wizReset();
+    renderWizard();
+  }
+
+  function openWizardAt(source) {
+    wizReset({ step: "found", source: { root: source.root, path: source.path } });
+    renderWizard();
+  }
+
+  function openWizardForJob(job) {
+    const m = job.meta || {};
+    const running = ACTIVE.has(job.status) && m.stage === "installing";
+    wizReset({
+      step: running || (m.stage === "installing" && job.status === "error") ? "installing" : "gamefile",
+      mode: "installer",
+      modeTouched: true,
+      jobId: job.id,
+      appid: m.appid || 0,
+      name: m.name || "",
+      source: job.root ? { root: job.root, path: job.path } : null,
+    });
+    renderWizard();
+  }
+
+  function wizClosed() {
+    wiz.open = false;
+    wiz.liveEl = null;
+    if (!wiz.away) showWizPill(false);
+  }
+
+  function wizGo(step) {
+    wiz.step = step;
+    renderWizard();
+  }
+
+  function wizBack() {
+    if (wiz.step === "pick") return "start";
+    if (wiz.step === "found") return "pick";
+    if (wiz.step === "name") return wiz.mode === "installer" ? "gamefile" : "found";
+    return null;
+  }
+
+  function wizStepLabel() {
+    const path = WIZ_STEPS[wiz.mode];
+    if (wiz.step === "found" && !wiz.scan) return "Step 1";
+    if (!path || !path[wiz.step]) return "";
+    return `Step ${path[wiz.step]} of ${path.total}`;
+  }
+
+  function wizTitle() {
+    return wiz.name && wiz.step !== "start" && wiz.step !== "pick" ? `Add ${wiz.name}` : "Add a game";
+  }
+
+  function renderWizard() {
+    wiz.open = true;
+    wiz.away = false;
+    wiz.liveEl = null;
+    showWizPill(false);
+    openSheet(
+      wizTitle(),
+      (body) => {
+        const alive = sheetGuard();
+        const head = el("div", "wiz-head");
+        const back = wizBack();
+        if (back) head.appendChild(button("‹ Back", "btn-ghost wiz-back", () => wizGo(back)));
+        const counter = el("span", "wiz-step", wizStepLabel());
+        head.appendChild(counter);
+        const view = el("div", "wiz-view");
+        body.append(head, view);
+        const steps = {
+          start: wizStart,
+          pick: wizPick,
+          found: wizFound,
+          installing: wizInstalling,
+          gamefile: wizGameFile,
+          name: wizName,
+          done: wizDone,
         };
-
-        function placeholder(text) {
-          const opt = el("option", "", text);
-          opt.value = ""; // never sent as a Proton name
-          return opt;
-        }
-
-        async function loadTools() {
-          if (toolsLoaded) return;
-          toolsLoaded = true;
-          const loading = placeholder("Loading…");
-          loading.disabled = true;
-          loading.selected = true;
-          toolSel.replaceChildren(loading);
-          try {
-            const t = await compatTools();
-            toolSel.replaceChildren();
-            for (const tool of t.tools || []) {
-              const extra = tool.is_default ? " (Steam default)" : tool.is_legacy ? " (old)" : "";
-              const opt = el("option", "", `${tool.display_name}${extra}`);
-              opt.value = tool.name;
-              opt.selected = tool.name === t.default;
-              toolSel.appendChild(opt);
-            }
-            if (!toolSel.options.length) toolSel.appendChild(placeholder("Steam's default Proton"));
-          } catch (e) {
-            // PocketScope then asks Steam for its own default version.
-            toolSel.replaceChildren(placeholder("Steam's default Proton (list unavailable)"));
-            setNote(msg, `Proton list: ${e.message}`, true);
-          }
-          toolsReady = true;
-          syncGo();
-        }
-
-        // Detected installers start ticked, unless the user set the box.
-        let installerTouched = false;
-        function refresh() {
-          const c = cands[sel];
-          const win = c.kind === "windows";
-          if (!installerTouched) installer.box.checked = win && Boolean(c.installer);
-          protonField.hidden = !win;
-          installer.lab.hidden = !win;
-          moveAppimage.lab.hidden = win || !/\.appimage$/i.test(c.name);
-          ldPreload.lab.hidden = win;
-          installerHint.textContent =
-            win && c.installer && !installer.box.checked
-              ? "This looks like an installer: tick the box above to install the game first."
-              : win && installer.box.checked
-                ? "Steam runs it with Proton; finish it on the console, then pick the game file (a banner shows when it's time)."
-                : "";
-          go.textContent = win && installer.box.checked ? "Start the installer" : "Add to Steam";
-          syncGo();
-          if (win) void loadTools();
-        }
-        installer.box.addEventListener("change", () => {
-          installerTouched = true;
-          refresh();
+        steps[wiz.step](view, alive, () => {
+          counter.textContent = wizStepLabel();
+          sheetTitle.textContent = wizTitle();
         });
+      },
+      { full: true, wizard: true }
+    );
+  }
 
-        go.addEventListener("click", async () => {
-          const c = cands[sel];
-          if (!c.loc) {
-            setNote(msg, "That file is outside the Files roots.", true);
-            return;
+  function wizQuestion(text) {
+    return el("h2", "wiz-q", text);
+  }
+
+  function optionCard(title, sub, iconKind, onClick) {
+    const b = button("", "opt-card", onClick);
+    const text = el("span", "opt-text");
+    text.append(el("span", "opt-title", title), el("span", "opt-sub", sub));
+    b.append(fileIcon(iconKind), text);
+    return b;
+  }
+
+  // Step 0: what to add (9d adds AppImage links and Flathub here).
+  function wizStart(view) {
+    view.append(
+      wizQuestion("What do you want to add?"),
+      optionCard("A game I downloaded", "Pick its folder, or its installer (a setup file)", "dir", () => wizGo("pick")),
+      optionCard("Download a game first", "From a link or a torrent. When it's done, its job card offers Add to Steam…", "tor", () => {
+        closeSheet();
+        void openDownloadFromHome();
+      })
+    );
+  }
+
+  // ~/Downloads when it exists, else the home root.
+  let downloadsCache = null;
+  async function downloadsDest() {
+    await ensureRoots();
+    const home = (fsState.roots[0] || {}).id || "";
+    if (downloadsCache && downloadsCache.root === home) return { ...downloadsCache };
+    let path = "";
+    try {
+      await apiJson(`/api/fs/list?${new URLSearchParams({ root: home, path: "Downloads" }).toString()}`);
+      path = "Downloads";
+    } catch {
+      // no Downloads folder: the home root
+    }
+    downloadsCache = { root: home, path };
+    return { ...downloadsCache };
+  }
+
+  async function openDownloadFromHome() {
+    try {
+      openDownloadSheet({ dest: await downloadsDest() });
+    } catch (e) {
+      showToast(e.message);
+    }
+  }
+
+  // Step "pick": a folder or a game/installer file.
+  function wizPick(view, alive) {
+    const status = note("Loading folders…");
+    view.append(wizQuestion("Where is the game?"), note("Open the game's folder and tap “Use this folder”, or tap its installer or game file.", "card-meta"), status);
+    void (async () => {
+      let dest;
+      try {
+        dest = wiz.startDir ? { ...wiz.startDir } : await downloadsDest();
+      } catch (e) {
+        setNote(status, e.message, true);
+        return;
+      }
+      if (!alive()) return;
+      status.remove();
+      const wrap = el("div", "dl-picker wiz-picker");
+      const head = el("div", "dl-picker-head");
+      const rootSel = el("select", "select");
+      for (const r of fsState.roots) {
+        const opt = el("option", "", r.label);
+        opt.value = r.id;
+        opt.selected = r.id === dest.root;
+        rootSel.appendChild(opt);
+      }
+      const up = button("↑ Up", "btn-ghost");
+      head.append(rootSel, up);
+      const where = el("div", "fs-meta st-path");
+      const use = button("Use this folder", "btn-primary");
+      const list = el("div", "dl-picker-list wiz-pick-list");
+      wrap.append(head, where, list);
+      view.append(use, wrap);
+      const choose = (loc) => {
+        wiz.source = loc;
+        wiz.startDir = { root: dest.root, path: dest.path };
+        wiz.scan = null;
+        wiz.sel = 0;
+        wiz.modeTouched = false;
+        wiz.mode = "";
+        wiz.name = "";
+        wizGo("found");
+      };
+      use.addEventListener("click", () => choose({ root: dest.root, path: dest.path }));
+      async function show() {
+        where.textContent = `${rootLabel(dest.root)}${dest.path ? ` / ${dest.path}` : ""}`;
+        use.disabled = !dest.path;
+        up.disabled = !dest.path;
+        list.replaceChildren(note("Loading…"));
+        try {
+          const data = await apiJson(`/api/fs/list?${new URLSearchParams({ root: dest.root, path: dest.path }).toString()}`);
+          if (!alive()) return;
+          list.replaceChildren();
+          const entries = (data.entries || []).filter((e) => e.is_dir || GAME_EXT_RE.test(e.name));
+          if (!entries.length) list.appendChild(note("No folders or game files here."));
+          for (const e of entries) {
+            const row = button("", "dl-folder wiz-entry", () => {
+              if (e.is_dir) {
+                dest.path = joinRelPath(dest.path, e.name);
+                void show();
+              } else {
+                choose({ root: dest.root, path: joinRelPath(dest.path, e.name) });
+              }
+            });
+            row.append(fileIcon(entryKind(e)), el("span", "wiz-entry-name", e.name));
+            list.appendChild(row);
           }
-          const win = c.kind === "windows";
-          if (busy || (win && !toolsReady)) return;
-          const payload = { root: c.loc.root, path: c.loc.path, name: name.value.trim(), compat_tool: win ? toolSel.value : "" };
-          busy = true;
-          syncGo();
+        } catch (err) {
+          list.replaceChildren(note(err.message, "job-error"));
+        }
+      }
+      rootSel.addEventListener("change", () => {
+        dest.root = rootSel.value;
+        dest.path = "";
+        void show();
+      });
+      up.addEventListener("click", () => {
+        dest.path = parentPath(dest.path);
+        void show();
+      });
+      void show();
+    })();
+  }
+
+  function sizeAndFolder(c) {
+    const folder = parentPath(c.rel || "");
+    return [formatBytes(c.size), folder ? `in ${folder}` : ""].filter(Boolean).join(" · ");
+  }
+
+  // Step 1: what PocketScope found there.
+  function wizFound(view, alive, relabel) {
+    const status = note(`Looking at ${(wiz.source && wiz.source.path.split("/").pop()) || "it"}…`);
+    view.append(status);
+    void (async () => {
+      let st;
+      try {
+        const [scan, steam] = await Promise.all([
+          wiz.scan ? Promise.resolve(wiz.scan) : postJson("/api/steam/scan", wiz.source),
+          steamStatus(true),
+        ]);
+        wiz.scan = scan;
+        st = steam;
+      } catch (e) {
+        if (!alive()) return;
+        setNote(status, e.message, true);
+        view.appendChild(button("Pick something else", "btn-secondary", () => wizGo("pick")));
+        return;
+      }
+      if (!alive()) return;
+      if (!st.available) {
+        setNote(status, "Steam isn't running on the PC. Start it (Game Mode) and try again.", true);
+        view.appendChild(button("Try again", "btn-primary", () => wizGo("found")));
+        return;
+      }
+      const cands = wiz.scan.candidates || [];
+      if (!cands.length) {
+        setNote(status, "No game found here. Pick the folder the game was unpacked into, or its installer.", true);
+        view.appendChild(button("Pick something else", "btn-secondary", () => wizGo("pick")));
+        return;
+      }
+      status.remove();
+      if (wiz.sel >= cands.length) wiz.sel = 0;
+      const c = cands[wiz.sel];
+      const win = c.kind === "windows";
+      if (!wiz.modeTouched) wiz.mode = win && c.installer ? "installer" : "ready";
+      if (wiz.mode === "installer" && !win) wiz.mode = "ready";
+      if (!wiz.name) wiz.name = wiz.scan.name || "";
+      relabel();
+      const msg = note("");
+      const card = el("div", "card wiz-card");
+      if (wiz.mode === "installer") {
+        const go = button("Install it", "btn-primary", async () => {
+          if (!c.loc) return setNote(msg, "That file is outside the Files folders.", true);
+          go.disabled = true;
           setNote(msg, "Talking to Steam…");
           try {
-            if (win && installer.box.checked) {
-              const data = await postJson("/api/steam/install/start", payload);
-              if (data.job) upsertJob(data.job);
-              if (!alive()) return;
-              closeSheet();
-              openJobs();
-              showJobsToast("Finish the installer on the console (the Input tab's trackpad helps), then tap “Pick the game file”.", true);
-              return;
-            }
-            payload.move_appimage = moveAppimage.box.checked;
-            payload.clear_ld_preload = ldPreload.box.checked;
-            const data = await postJson("/api/steam/shortcuts", payload);
-            const sc = data.shortcut || {};
-            if (fsState.loaded) void loadDir(fsState.root, fsState.path);
-            const art = await artworkOrHint(sc.appid, sc.name);
-            if (!alive()) return;
-            body.replaceChildren(
-              el("p", "card-meta", `“${sc.name}” is in your Steam library${sc.compat_tool_name ? ` (${sc.compat_tool_name})` : ""}.`),
-              art
-            );
+            const data = await postJson("/api/steam/install/start", {
+              root: c.loc.root,
+              path: c.loc.path,
+              name: wiz.name || wiz.scan.name || c.name,
+              compat_tool: wiz.tool,
+            });
+            if (data.job) upsertJob(data.job);
+            wiz.jobId = data.job.id;
+            wiz.appid = (data.job.meta || {}).appid || 0;
+            if (alive()) wizGo("installing");
           } catch (e) {
-            busy = false;
-            syncGo();
+            go.disabled = false;
             setNote(msg, e.message, true);
           }
         });
-
-        const exeLabel = cands.length > 1 ? `Executable (${cands.length} found, best guess first)` : "Executable";
-        body.append(
-          labelled("Name", name),
-          labelled(exeLabel, candidateList(cands, (i) => {
-            sel = i;
-            refresh();
-          })),
-          protonField,
-          installer.lab,
-          installerHint,
-          moveAppimage.lab,
-          ldPreload.lab,
+        card.append(
+          el("div", "card-kicker", "This is an installer"),
+          el("div", "wiz-file", c.name),
+          el("p", "card-meta", "PocketScope starts it on the PC; you click through it on the TV or with the keys here."),
           go,
-          msg
+          button("No, this is the game itself", "btn-link", () => {
+            wiz.mode = "ready";
+            wiz.modeTouched = true;
+            wizGo("found");
+          })
         );
-        refresh();
-      })();
+      } else {
+        card.append(
+          el("div", "card-kicker", "Ready to play"),
+          el("div", "wiz-file", c.name),
+          note(sizeAndFolder(c)),
+          el("p", "card-meta", win ? "Windows game (runs with Proton)" : "Linux game"),
+          button("Next", "btn-primary", () => wizGo("name"))
+        );
+        if (win) {
+          card.appendChild(
+            button("It's an installer", "btn-link", () => {
+              wiz.mode = "installer";
+              wiz.modeTouched = true;
+              wizGo("found");
+            })
+          );
+        }
+      }
+      view.append(card, msg);
+      if (cands.length > 1) {
+        const others = button(wiz.showOthers ? "Hide the other files" : "Not this file? Show other files", "btn-link", () => {
+          wiz.showOthers = !wiz.showOthers;
+          wizGo("found");
+        });
+        view.appendChild(others);
+        if (wiz.showOthers) {
+          const list = candidateList(cands, (i) => {
+            wiz.sel = i;
+            wiz.modeTouched = false;
+            wiz.showOthers = false;
+            wizGo("found");
+          });
+          list.querySelectorAll("input")[wiz.sel].checked = true;
+          view.appendChild(list);
+        }
+      }
+      view.appendChild(wizAdvanced(c));
+    })();
+  }
+
+  // Step 1's closed Advanced: Proton version, LD_PRELOAD, AppImage move.
+  function wizAdvanced(c) {
+    const adv = el("details", "st-advanced");
+    adv.appendChild(el("summary", "", "Advanced"));
+    if (c.kind === "windows") {
+      const sel = el("select", "select");
+      const def = el("option", "", "Steam's default Proton");
+      def.value = "";
+      sel.appendChild(def);
+      sel.addEventListener("change", () => (wiz.tool = sel.value));
+      let loaded = false;
+      adv.addEventListener("toggle", async () => {
+        if (!adv.open || loaded) return;
+        loaded = true;
+        try {
+          const t = await compatTools();
+          for (const tool of t.tools || []) {
+            const extra = tool.is_default ? " (Steam default)" : tool.is_legacy ? " (old)" : "";
+            const opt = el("option", "", `${tool.display_name}${extra}`);
+            opt.value = tool.name;
+            opt.selected = tool.name === wiz.tool;
+            sel.appendChild(opt);
+          }
+        } catch (e) {
+          adv.appendChild(note(`Proton list: ${e.message}`, "job-error"));
+        }
+      });
+      adv.appendChild(labelled("Proton version", sel));
+    } else {
+      const ld = checkRow('Launch with LD_PRELOAD="" (fixes some native games on NVIDIA; the Steam overlay then stays off)', wiz.ldPreload);
+      ld.box.addEventListener("change", () => (wiz.ldPreload = ld.box.checked));
+      adv.appendChild(ld.lab);
+      if (/\.appimage$/i.test(c.name)) {
+        const mv = checkRow("Move the AppImage to ~/AppImages", wiz.moveAppimage);
+        mv.box.addEventListener("change", () => (wiz.moveAppimage = mv.box.checked));
+        adv.appendChild(mv.lab);
+      }
+    }
+    return adv;
+  }
+
+  function wizJob() {
+    return wiz.jobId ? jobsState.jobs.get(wiz.jobId) || null : null;
+  }
+
+  function liveText(job) {
+    if (!job) return "Starting…";
+    if (ACTIVE.has(job.status)) {
+      return /^Starting/.test(job.detail || "") || !job.detail ? "Starting…" : "The installer is running on the PC";
+    }
+    return job.error || "The installer stopped.";
+  }
+
+  function wizKeys(msg) {
+    const grid = el("div", "key-grid wiz-keys");
+    for (const [label, key] of WIZ_KEYS) {
+      const b = button(label, ["←", "→", "↑", "↓"].includes(label) ? "nav-key" : "", async () => {
+        b.classList.add("flash");
+        window.setTimeout(() => b.classList.remove("flash"), 150);
+        try {
+          await postJson("/api/input/key", { key });
+        } catch (e) {
+          setNote(msg, e.message, true);
+        }
+      });
+      grid.appendChild(b);
+    }
+    return grid;
+  }
+
+  // Leave for the Input tab's trackpad; a pill brings the wizard back.
+  function wizAway() {
+    wiz.away = true;
+    closeSheet();
+    wizPill.textContent = "‹ Back to the install";
+    wizPill.classList.remove("needs-act");
+    showWizPill(true);
+    selectTab("input");
+    wizJobTick();
+  }
+
+  wizPill.addEventListener("click", () => {
+    wiz.away = false;
+    showWizPill(false);
+    const job = wizJob();
+    if (wiz.step === "installing" && job && (job.meta || {}).stage === "pick_exe") wiz.step = "gamefile";
+    renderWizard();
+  });
+
+  function waitJob(id, pred, ms) {
+    return new Promise((resolve, reject) => {
+      const t0 = Date.now();
+      const tick = () => {
+        const job = jobsState.jobs.get(id);
+        if (job && pred(job)) return resolve(job);
+        if (Date.now() - t0 > ms) return reject(new Error("The installer is still running on the PC: close it there first."));
+        void loadJobs();
+        window.setTimeout(tick, 600);
+      };
+      tick();
     });
   }
 
-  function openInstallFinishSheet(job) {
-    const meta = job.meta || {};
-    openSheet(`Finish ${meta.name || job.title}`, (body) => {
-      const alive = sheetGuard();
-      let scanSeq = 0;
-      const status = note("Looking for the game files the installer added…");
-      const list = el("div");
-      const msg = note("");
-      const finish = button("Use this file", "btn-primary");
-      finish.disabled = true;
-      const other = button("Look in another folder", "btn-secondary");
-      const openPfx = button("Open the game's Windows files (C: drive)", "btn-secondary");
-      openPfx.hidden = true;
-      body.append(status, list, finish, other, openPfx, msg);
-      let cands = [];
-      let sel = 0;
-
-      async function scan(extra) {
-        setNote(status, "Scanning…");
-        list.replaceChildren();
-        finish.disabled = true;
-        const my = ++scanSeq;
-        try {
-          const data = await postJson("/api/steam/install/scan", { job_id: job.id, ...(extra || {}) });
-          if (my !== scanSeq || !alive()) return;
-          if (data.prefix) {
-            openPfx.hidden = false;
-            openPfx.onclick = () => openInFiles(data.prefix.root, data.prefix.path);
-          }
-          cands = data.candidates || [];
-          sel = 0;
-          if (!cands.length) {
-            setNote(status, data.note || "No new .exe found. If you installed outside C:\\, look in that folder.");
-            return;
-          }
-          setNote(status, `${cands.length} .exe file(s), best guess first:`);
-          list.appendChild(candidateList(cands, (i) => (sel = i)));
-          finish.disabled = false;
-        } catch (e) {
-          if (my === scanSeq) setNote(status, e.message, true);
+  // "Abort and remove the shortcut" (steps 2 and 3), with a confirm.
+  function abortBox(msg) {
+    const wrap = el("div", "wiz-abort");
+    const ask = button("Abort and remove the shortcut", "btn-danger", () => {
+      ask.hidden = true;
+      confirmBox.hidden = false;
+    });
+    const confirmBox = el("div", "dl-box wiz-confirm");
+    confirmBox.hidden = true;
+    const del = checkRow("Also delete what the installer put in the game's Windows files (C: drive)", false);
+    const yes = button("Yes, remove it", "btn-danger", async () => {
+      yes.disabled = true;
+      wiz.aborting = true;
+      try {
+        const job = wizJob();
+        if (job && ACTIVE.has(job.status)) {
+          setNote(msg, "Stopping the installer…");
+          await apiJson(`/api/jobs/${encodeURIComponent(wiz.jobId)}/cancel`, { method: "POST" });
+          await waitJob(wiz.jobId, (j) => !ACTIVE.has(j.status), 60000);
         }
+        setNote(msg, "Removing the shortcut…");
+        const data = await postJson("/api/steam/install/abort", { job_id: wiz.jobId, delete_prefix: del.box.checked });
+        if (data.job) upsertJob(data.job);
+        closeSheet();
+        wizReset();
+        showToast(data.warning || "Install aborted: its Steam shortcut is gone.");
+      } catch (e) {
+        wiz.aborting = false;
+        yes.disabled = false;
+        setNote(msg, e.message, true);
       }
+    });
+    const no = button("Keep it", "btn-ghost", () => {
+      ask.hidden = false;
+      confirmBox.hidden = true;
+    });
+    confirmBox.append(el("p", "card-meta", "Removes the Steam shortcut made for this installer."), del.lab, yes, no);
+    wrap.append(ask, confirmBox);
+    return wrap;
+  }
 
-      other.addEventListener("click", async () => {
-        other.disabled = true;
+  // Step 2: the installer runs on the PC.
+  function wizInstalling(view) {
+    const job = wizJob();
+    const msg = note("");
+    const live = el("p", "wiz-live", liveText(job));
+    wiz.liveEl = live;
+    const active = !job || ACTIVE.has(job.status);
+    view.append(wizQuestion("Installing on the PC"), live);
+    if (active) {
+      const track = el("div", "progress-track indeterminate");
+      track.appendChild(el("div", "progress-fill"));
+      view.append(
+        track,
+        el("p", "card-meta", "If it asks for a folder, pick one you'll find again, e.g. on a games drive."),
+        el("div", "dl-label", "Keys for the installer"),
+        wizKeys(msg),
+        button("Trackpad", "btn-secondary", wizAway),
+        button("Cancel", "btn-secondary", async (ev) => {
+          ev.currentTarget.disabled = true;
+          try {
+            const data = await apiJson(`/api/jobs/${encodeURIComponent(wiz.jobId)}/cancel`, { method: "POST" });
+            if (data.job) upsertJob(data.job);
+            setNote(msg, "Asking Steam to stop it…");
+          } catch (e) {
+            setNote(msg, e.message, true);
+          }
+        })
+      );
+    } else {
+      live.className = "wiz-live job-error";
+      view.append(button("Pick the game file anyway", "btn-primary", () => wizGo("gamefile")));
+    }
+    view.append(msg, abortBox(msg));
+  }
+
+  // Called on every jobs render: follow the wizard's installer job.
+  function wizJobTick() {
+    if (!wiz.jobId || (!wiz.open && !wiz.away)) return;
+    const job = wizJob();
+    if (!job) return;
+    const m = job.meta || {};
+    const key = `${job.status}|${m.stage}|${job.detail || ""}`;
+    if (key === wiz.lastJobKey) return;
+    const first = !wiz.lastJobKey;
+    wiz.lastJobKey = key;
+    if (wiz.step !== "installing" || wiz.aborting) return;
+    const pickNow = m.stage === "pick_exe" && !ACTIVE.has(job.status);
+    if (wiz.away) {
+      // On the Input tab: don't move on, only say so on the pill.
+      if (pickNow) {
+        wizPill.textContent = "The installer finished: pick the game file →";
+        wizPill.classList.add("needs-act");
+      }
+      return;
+    }
+    if (pickNow) {
+      wizGo("gamefile");
+    } else if (!ACTIVE.has(job.status)) {
+      if (!first) wizGo("installing"); // show the failure
+    } else if (wiz.liveEl) {
+      wiz.liveEl.textContent = liveText(job);
+    }
+  }
+
+  // Step 3: which file starts the game (installers only).
+  function wizGameFile(view, alive) {
+    const msg = note("");
+    const status = note("Looking for the game files the installer added…");
+    const body = el("div", "dl-box");
+    view.append(wizQuestion("Which file starts the game?"), status, body);
+    const other = button("Look in another folder", "btn-secondary");
+    const adv = el("details", "st-advanced");
+    adv.appendChild(el("summary", "", "Advanced"));
+    adv.hidden = true;
+    view.append(other, msg, adv, abortBox(msg));
+
+    function showPicker(intro) {
+      other.hidden = true;
+      const box = el("div", "dl-box");
+      void (async () => {
+        let dest;
         try {
+          dest = wiz.source ? { root: wiz.source.root, path: parentPath(wiz.source.path) } : await downloadsDest();
           await ensureRoots();
         } catch (e) {
-          other.disabled = false;
           setNote(msg, e.message, true);
           return;
         }
         if (!alive()) return;
-        const dest = defaultDest();
-        const all = checkRow("Show every .exe, not only the new ones", false);
+        const all = checkRow("Show every game file, not only the new ones", false);
         const picker = folderPicker(dest, () => {});
-        const go = button("Scan this folder", "btn-secondary", () => void scan({ root: dest.root, path: dest.path, all: all.box.checked }));
-        const box = el("div", "dl-box");
-        box.append(picker.el, all.lab, go);
-        other.replaceWith(box);
+        const go = button("Look in this folder", "btn-secondary", () => void scan({ root: dest.root, path: dest.path, all: all.box.checked }));
+        box.append(...(intro ? [el("p", "card-meta", intro)] : []), picker.el, all.lab, go);
         void picker.show();
-      });
+      })();
+      other.after(box);
+    }
+    other.addEventListener("click", () => showPicker(""));
 
-      finish.addEventListener("click", async () => {
-        const c = cands[sel];
-        if (!c) return;
-        finish.disabled = true;
-        setNote(msg, "Pointing the shortcut at the game…");
-        try {
-          const data = await postJson("/api/steam/install/finish", { job_id: job.id, exe: c.path });
-          if (data.job) upsertJob(data.job);
-          const sc = data.shortcut || {};
-          const art = await artworkOrHint(sc.appid, sc.name);
-          if (!alive()) return;
-          body.replaceChildren(
-            el("p", "card-meta", `Done: “${sc.name}” now starts ${c.name}, with the prefix the installer used.`),
-            art
-          );
-        } catch (e) {
-          finish.disabled = false;
-          setNote(msg, e.message, true);
+    function render() {
+      body.replaceChildren();
+      const cands = (wiz.files && wiz.files.candidates) || [];
+      if (wiz.files && wiz.files.prefix && adv.hidden) {
+        const pfx = wiz.files.prefix;
+        adv.appendChild(button("Open the game's Windows files (C: drive)", "btn-secondary", () => openInFiles(pfx.root, pfx.path)));
+        adv.hidden = false;
+      }
+      if (!cands.length) {
+        status.textContent = "";
+        if (other.hidden === false) {
+          showPicker("The installer may have put the game outside the game's Windows files (C: drive). Open the folder you picked in the installer.");
         }
+        return;
+      }
+      status.textContent = cands.length > 1 ? "Best guess:" : "";
+      if (wiz.fileSel >= cands.length) wiz.fileSel = 0;
+      const c = cands[wiz.fileSel];
+      const card = el("div", "card wiz-card");
+      card.append(
+        el("div", "wiz-file", c.name),
+        note(sizeAndFolder(c)),
+        button("Use this", "btn-primary", () => {
+          wiz.exe = c.path;
+          wizGo("name");
+        })
+      );
+      body.appendChild(card);
+      if (cands.length > 1) {
+        const toggle = button(wiz.showOthers ? "Hide the other files" : "Show other files", "btn-link", () => {
+          wiz.showOthers = !wiz.showOthers;
+          render();
+        });
+        body.appendChild(toggle);
+        if (wiz.showOthers) {
+          const list = candidateList(cands, (i) => {
+            wiz.fileSel = i;
+            wiz.showOthers = false;
+            render();
+          });
+          list.querySelectorAll("input")[wiz.fileSel].checked = true;
+          body.appendChild(list);
+        }
+      }
+    }
+
+    async function scan(extra) {
+      status.textContent = "Looking…";
+      try {
+        const data = await postJson("/api/steam/install/scan", { job_id: wiz.jobId, ...(extra || {}) });
+        if (!alive()) return;
+        wiz.files = data;
+        wiz.fileSel = 0;
+        if (!(data.candidates || []).length && extra) {
+          setNote(status, "No game file in that folder.", true);
+          return;
+        }
+        render();
+      } catch (e) {
+        if (alive()) setNote(status, e.message, true);
+      }
+    }
+    if (wiz.files) render();
+    else void scan();
+  }
+
+  // Step 4: name and cover; the shortcut is created (ready) or finished
+  // (installer) here, then the chosen artwork is applied to it.
+  function wizName(view, alive) {
+    const name = textInput("Name in Steam");
+    name.value = wiz.name;
+    name.autocapitalize = "words";
+    name.addEventListener("input", () => (wiz.name = name.value));
+    const preview = el("div", "wiz-cover-row");
+    const coverCtl = el("div", "dl-box");
+    const msg = note("");
+    const go = button(wiz.mode === "installer" ? "Finish" : "Add to Steam", "btn-primary");
+    view.append(wizQuestion("Name and cover"), labelled("Name", name), preview, coverCtl, go, msg);
+    if (!wiz.art) wiz.art = { state: "idle", gameId: null, gameName: "", thumb: "", pick: "", none: false, key: true };
+    const art = wiz.art;
+
+    function drawPreview() {
+      const box = el("div", "lib-cover wiz-cover");
+      if (art.thumb && !art.none) {
+        const img = el("img");
+        img.alt = "";
+        img.referrerPolicy = "no-referrer";
+        img.src = art.thumb;
+        box.appendChild(img);
+      } else {
+        box.appendChild(nameTile(name.value.trim() || wiz.name));
+      }
+      const side = el("div", "wiz-cover-side");
+      if (!art.key) {
+        side.appendChild(note("Add covers: save a free SteamGridDB key in ⚙ Settings.", "card-meta"));
+      } else if (art.state === "loading") {
+        side.appendChild(note("Finding a cover…"));
+      } else {
+        side.appendChild(
+          note(art.none ? "No cover" : art.gameName ? `Cover: ${art.gameName}` : "No cover found", "card-meta")
+        );
+        side.appendChild(button("Change cover", "btn-secondary", openChooser));
+        side.appendChild(
+          button(art.none ? "Use a cover" : "No cover", "btn-ghost", () => {
+            art.none = !art.none;
+            drawPreview();
+          })
+        );
+      }
+      preview.replaceChildren(box, side);
+    }
+
+    async function topCapsule(g) {
+      const qs = new URLSearchParams({ game_id: String(g.id), kind: "capsule" });
+      const data = await apiJson(`/api/steam/artwork/assets?${qs.toString()}`);
+      return data.assets || [];
+    }
+
+    async function autoFind() {
+      art.state = "loading";
+      drawPreview();
+      try {
+        const term = (name.value.trim() || wiz.name).slice(0, 100);
+        const data = await apiJson(`/api/steam/artwork/search?q=${encodeURIComponent(term)}`);
+        const g = (data.games || [])[0];
+        if (g) {
+          const caps = await topCapsule(g);
+          art.gameId = g.id;
+          art.gameName = `${g.name}${g.year ? ` (${g.year})` : ""}`;
+          art.thumb = caps.length ? caps[0].thumb : "";
+          art.pick = "";
+        }
+      } catch {
+        // no cover; the user can search by hand
+      }
+      art.state = "done";
+      if (alive()) drawPreview();
+    }
+
+    // Pick a SteamGridDB game and (optionally) its portrait; kept in the
+    // wizard and applied once the shortcut exists.
+    function openChooser() {
+      const q = textInput("Game name on SteamGridDB");
+      q.value = name.value.trim() || wiz.name;
+      const find = button("Search", "btn-secondary");
+      const row = el("div", "dl-row");
+      row.append(q, find);
+      const results = el("div", "dl-picker-list");
+      const grid = el("div", "st-art-grid st-art-capsule");
+      const done = button("Done", "btn-ghost", () => coverCtl.replaceChildren());
+      coverCtl.replaceChildren(row, results, grid, done);
+      let seq = 0;
+      async function search() {
+        const term = q.value.trim();
+        if (!term) return;
+        const my = ++seq;
+        results.replaceChildren(note("Searching…"));
+        grid.replaceChildren();
+        try {
+          const data = await apiJson(`/api/steam/artwork/search?q=${encodeURIComponent(term)}`);
+          if (my !== seq) return;
+          results.replaceChildren();
+          if (!(data.games || []).length) results.appendChild(note("No match. Try a shorter name."));
+          for (const g of data.games || []) {
+            results.appendChild(
+              button(`${g.name}${g.year ? ` (${g.year})` : ""}${g.verified ? " ✓" : ""}`, "dl-folder", async () => {
+                const mine = ++seq;
+                grid.replaceChildren(note("Loading covers…"));
+                try {
+                  const caps = await topCapsule(g);
+                  if (mine !== seq) return;
+                  art.gameId = g.id;
+                  art.gameName = `${g.name}${g.year ? ` (${g.year})` : ""}`;
+                  art.thumb = caps.length ? caps[0].thumb : "";
+                  art.pick = "";
+                  art.none = false;
+                  drawPreview();
+                  grid.replaceChildren();
+                  if (!caps.length) grid.appendChild(note("No portrait covers for this game: the other artwork is still used."));
+                  caps.forEach((a, i) => {
+                    const tile = el("button", `st-art${i === 0 ? " applied" : ""}`);
+                    tile.type = "button";
+                    const img = el("img");
+                    img.src = a.thumb;
+                    img.alt = "";
+                    img.loading = "lazy";
+                    img.referrerPolicy = "no-referrer";
+                    tile.appendChild(img);
+                    tile.addEventListener("click", () => {
+                      for (const t of grid.children) t.classList.remove("applied");
+                      tile.classList.add("applied");
+                      art.thumb = a.thumb;
+                      art.pick = i === 0 ? "" : a.url;
+                      drawPreview();
+                    });
+                    grid.appendChild(tile);
+                  });
+                } catch (e) {
+                  if (mine === seq) grid.replaceChildren(note(e.message, "job-error"));
+                }
+              })
+            );
+          }
+        } catch (e) {
+          if (my === seq) results.replaceChildren(note(e.message, "job-error"));
+        }
+      }
+      find.addEventListener("click", () => void search());
+      q.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") void search();
       });
-      void scan();
+      void search();
+    }
+
+    go.addEventListener("click", async () => {
+      const finalName = name.value.trim();
+      if (!finalName) return setNote(msg, "Type a name first.", true);
+      wiz.name = finalName;
+      go.disabled = true;
+      setNote(msg, "Talking to Steam…");
+      let sc;
+      try {
+        if (wiz.mode === "installer") {
+          const data = await postJson("/api/steam/install/finish", { job_id: wiz.jobId, exe: wiz.exe, name: finalName });
+          if (data.job) upsertJob(data.job);
+          sc = data.shortcut || {};
+        } else {
+          const c = wiz.scan.candidates[wiz.sel];
+          if (!c.loc) throw new Error("That file is outside the Files folders.");
+          const win = c.kind === "windows";
+          const data = await postJson("/api/steam/shortcuts", {
+            root: c.loc.root,
+            path: c.loc.path,
+            name: finalName,
+            compat_tool: win ? wiz.tool : "",
+            move_appimage: !win && wiz.moveAppimage,
+            clear_ld_preload: !win && wiz.ldPreload,
+          });
+          sc = data.shortcut || {};
+        }
+      } catch (e) {
+        go.disabled = false;
+        setNote(msg, e.status === 503 ? steamDownText(e) : e.message, true);
+        return;
+      }
+      wiz.appid = sc.appid;
+      wiz.jobId = "";
+      let artNote = "";
+      let covered = false;
+      if (art.gameId && !art.none) {
+        setNote(msg, "Adding the cover…");
+        try {
+          const payload = { game_id: art.gameId };
+          if (art.pick) payload.pick = { capsule: art.pick };
+          const r = await postJson(`/api/steam/shortcuts/${encodeURIComponent(sc.appid)}/artwork`, payload);
+          covered = (r.applied || []).includes("capsule");
+          if ((r.failed || []).length) artNote = `Some artwork failed: ${r.failed.map((f) => f.kind).join(", ")}.`;
+        } catch (e) {
+          artNote = `The cover could not be added: ${e.message}`;
+        }
+      }
+      void loadLibrary(true);
+      wiz.done = { appid: sc.appid, name: sc.name || finalName, covered, artNote };
+      if (alive()) wizGo("done");
     });
+
+    drawPreview();
+    void (async () => {
+      try {
+        art.key = Boolean((await steamStatus()).steamgriddb);
+      } catch {
+        art.key = false;
+      }
+      if (!alive()) return;
+      if (art.key && art.state === "idle") void autoFind();
+      else drawPreview();
+    })();
+  }
+
+  // Step 5: done.
+  function wizDone(view) {
+    const d = wiz.done || {};
+    const msg = note(d.artNote || "");
+    view.append(
+      el("div", "wiz-done-cover", ""),
+      wizQuestion(d.name || "Done"),
+      el("p", "card-meta", "is in your Steam library."),
+      button("Play now", "btn-primary", () => void playGame(d.appid, msg)),
+      button("Add another", "btn-secondary", openWizard),
+      button("Close", "btn-ghost", closeSheet),
+      msg
+    );
+    view.firstChild.appendChild(coverBox(d.appid, d.name, d.covered, Date.now(), "lib-cover-big"));
   }
 
   function openInstallAbortSheet(job) {
@@ -1920,72 +2654,250 @@
     });
   }
 
-  function openShortcutSheet(sc) {
-    openSheet(sc.name || "Shortcut", (body) => {
+  // ---------------------------------------------------------------------
+  // Home: Library (non-Steam games as covers) and the game sheet
+  // ---------------------------------------------------------------------
+  const libGrid = document.getElementById("lib-grid");
+  const libStatus = document.getElementById("lib-status");
+  const libSearch = document.getElementById("lib-search");
+  const libMore = document.getElementById("lib-more");
+  const LIB_CAP = 12; // recently played first; search finds the rest
+  const libState = { items: null, loadedAt: 0, loading: null, again: false, showAll: false, error: "" };
+
+  function steamDownText(err) {
+    return err && [502, 503, 504].includes(err.status)
+      ? "Steam isn't running on the PC. Start it (Game Mode) and try again."
+      : (err && err.message) || "Steam isn't reachable.";
+  }
+
+  function loadLibrary(force) {
+    if (libState.loading) {
+      if (force) libState.again = true;
+      return libState.loading;
+    }
+    if (!force && libState.items && Date.now() - libState.loadedAt < 20000) {
+      renderLibrary();
+      return Promise.resolve();
+    }
+    libState.loading = (async () => {
+      if (!libState.items) libStatus.textContent = "Loading your games…";
+      try {
+        const data = await apiJson("/api/steam/shortcuts");
+        libState.items = data.shortcuts || [];
+        libState.error = "";
+        libState.loadedAt = Date.now();
+      } catch (e) {
+        libState.error = steamDownText(e);
+      }
+      libState.loading = null;
+      renderLibrary();
+      if (libState.again) {
+        libState.again = false;
+        await loadLibrary(true);
+      }
+    })();
+    return libState.loading;
+  }
+
+  function coverUrl(appid, v) {
+    return `/api/steam/shortcuts/${encodeURIComponent(appid)}/cover?v=${encodeURIComponent(v || 0)}`;
+  }
+
+  function nameTile(name) {
+    return el("span", "lib-cover-name", name || "?");
+  }
+
+  // A portrait cover (the shortcut's own, from Steam's grid folder), or a
+  // tile with the name when there is none.
+  function coverBox(appid, name, hasCover, v, extra) {
+    const box = el("div", `lib-cover${extra ? ` ${extra}` : ""}`);
+    if (hasCover) {
+      const img = el("img");
+      img.alt = "";
+      img.loading = "lazy";
+      img.decoding = "async";
+      img.addEventListener("error", () => img.replaceWith(nameTile(name)));
+      img.src = coverUrl(appid, v);
+      box.appendChild(img);
+    } else {
+      box.appendChild(nameTile(name));
+    }
+    return box;
+  }
+
+  function renderLibrary() {
+    const items = libState.items;
+    libGrid.replaceChildren();
+    libMore.hidden = true;
+    if (!items) {
+      libSearch.hidden = true;
+      libStatus.replaceChildren(
+        document.createTextNode(libState.error || "Loading your games…"),
+        ...(libState.error ? [button("Try again", "btn-ghost lib-retry", () => void loadLibrary(true))] : [])
+      );
+      return;
+    }
+    libSearch.hidden = items.length <= 8;
+    const term = libSearch.hidden ? "" : libSearch.value.trim().toLowerCase();
+    const list = term ? items.filter((s) => s.name.toLowerCase().includes(term)) : items;
+    const shown = term || libState.showAll ? list : list.slice(0, LIB_CAP);
+    if (!items.length) {
+      libStatus.textContent = libState.error || "No games yet. Tap “Add a game or app” to add your first one.";
+      return;
+    }
+    libStatus.textContent = libState.error || (term && !list.length ? "No game with that name." : "");
+    for (const sc of shown) {
+      const tile = button("", "lib-tile", () => openGameSheet(sc));
+      tile.setAttribute("aria-label", sc.name);
+      tile.append(coverBox(sc.appid, sc.name, sc.has_cover, sc.cover_v), el("span", "lib-name", sc.name));
+      libGrid.appendChild(tile);
+    }
+    if (shown.length < list.length) {
+      libMore.hidden = false;
+      libMore.textContent = `Show all ${list.length} games`;
+    }
+  }
+
+  libSearch.addEventListener("input", renderLibrary);
+  libMore.addEventListener("click", () => {
+    libState.showAll = true;
+    renderLibrary();
+  });
+
+  function showToast(text) {
+    hideUndoToast();
+    const t = el("div", "toast");
+    t.setAttribute("role", "status");
+    t.appendChild(el("span", "toast-text", text));
+    document.body.appendChild(t);
+    undoToast.el = t;
+    undoToast.timer = window.setTimeout(hideUndoToast, 6000);
+  }
+
+  function kindText(d) {
+    if (d.kind === "linux" || (d.exe !== undefined && !d.compat_tool)) return "Linux game";
+    const tool = d.compat_tool_name || d.compat_tool;
+    return tool ? `Windows game · ${tool}` : "Windows game";
+  }
+
+  async function playGame(appid, msg) {
+    setNote(msg, "Starting it on the PC…");
+    try {
+      await postJson(`/api/steam/shortcuts/${encodeURIComponent(appid)}/play`, {});
+      setNote(msg, "Started: look at the TV.");
+    } catch (e) {
+      setNote(msg, e.status === 502 || e.status === 503 ? steamDownText(e) : e.message, true);
+    }
+  }
+
+  function openGameSheet(sc) {
+    const known = (libState.items || []).find((x) => x.appid === sc.appid);
+    const g = known || { ...sc, has_cover: true, cover_v: Date.now() };
+    openSheet(g.name || "Game", (body) => {
       const alive = sheetGuard();
-      const info = note("Loading…");
-      body.appendChild(info);
+      let name = g.name || "";
+      const hero = el("div", "game-hero");
+      const drawCover = (v) => hero.replaceChildren(coverBox(g.appid, name, g.has_cover || v, v || g.cover_v, "lib-cover-big"));
+      drawCover(0);
+      const kindLine = note(g.kind ? kindText(g) : "", "card-meta game-kind");
+      const msg = note("");
+      const play = button("Play", "btn-primary game-play", () => void playGame(g.appid, msg));
+      const coverBtn = button("Change cover", "btn-secondary");
+      const renameBtn = button("Rename", "btn-secondary");
+      const row = el("div", "game-row");
+      row.append(coverBtn, renameBtn);
+      const extra = el("div", "dl-box");
+      const adv = el("details", "st-advanced");
+      adv.appendChild(el("summary", "", "Advanced"));
+      adv.hidden = true;
+      body.append(hero, kindLine, play, row, extra, adv, msg);
+
+      coverBtn.addEventListener("click", async () => {
+        extra.replaceChildren(note("Loading…"));
+        const panel = await artworkOrHint(g.appid, name, () => {
+          drawCover(Date.now());
+          void loadLibrary(true);
+        });
+        if (alive()) extra.replaceChildren(panel);
+      });
+      renameBtn.addEventListener("click", () => {
+        const input = textInput("Name in Steam");
+        input.value = name;
+        input.autocapitalize = "words";
+        const save = button("Save name", "btn-primary", async () => {
+          const next = input.value.trim();
+          if (!next) return;
+          save.disabled = true;
+          try {
+            const r = await postJson(`/api/steam/shortcuts/${encodeURIComponent(g.appid)}/rename`, { name: next });
+            name = (r.shortcut && r.shortcut.name) || next;
+            if (!alive()) return;
+            sheetTitle.textContent = name;
+            extra.replaceChildren();
+            void loadLibrary(true);
+          } catch (e) {
+            save.disabled = false;
+            setNote(msg, e.message, true);
+          }
+        });
+        extra.replaceChildren(labelled("New name", input), save);
+        input.focus();
+      });
+
       void (async () => {
         let d;
         try {
-          d = (await apiJson(`/api/steam/shortcuts/${encodeURIComponent(sc.appid)}`)).shortcut;
+          d = (await apiJson(`/api/steam/shortcuts/${encodeURIComponent(g.appid)}`)).shortcut;
         } catch (e) {
-          setNote(info, e.message, true);
+          if (alive()) setNote(msg, steamDownText(e), true);
           return;
         }
         if (!alive()) return;
-        info.className = "fs-meta st-path";
-        info.textContent = [d.exe, d.compat_tool_name ? `Proton: ${d.compat_tool_name}` : "Native (no Proton)"].filter(Boolean).join(" · ");
-        if (d.prefix) body.appendChild(button("Open the game's Windows files (C: drive)", "btn-secondary", () => openInFiles(d.prefix.root, d.prefix.path)));
+        kindLine.textContent = kindText(d);
+        if (d.prefix) {
+          adv.appendChild(button("Open the game's Windows files (C: drive)", "btn-secondary", () => openInFiles(d.prefix.root, d.prefix.path)));
+        }
         if (d.compat_tool && d.has_prefix) {
-          const adv = el("details", "st-advanced");
-          adv.append(
-            el("summary", "", "Advanced"),
-            button("Run a patch or redistributable…", "btn-secondary", () => openRunInPrefixPicker(d))
-          );
-          body.appendChild(adv);
+          adv.appendChild(button("Run a patch or redistributable…", "btn-secondary", () => openRunInPrefixPicker(d)));
         }
-        const art = await artworkOrHint(d.appid, d.name);
-        if (alive()) body.appendChild(art);
+        adv.appendChild(button("Remove from Steam", "btn-danger", () => openRemoveSheet({ ...d, name })));
+        adv.hidden = false;
       })();
     });
   }
 
-  function openShortcutsSheet() {
-    openSheet("Steam shortcuts", (body) => {
+  function openRemoveSheet(d) {
+    openSheet(`Remove ${d.name} from Steam?`, (body) => {
       const alive = sheetGuard();
-      const q = textInput("Search");
-      const status = note("Loading…");
-      const list = el("div", "dl-picker-list st-list");
-      body.append(q, status, list);
-      let all = [];
-      const render = () => {
-        const term = q.value.trim().toLowerCase();
-        list.replaceChildren();
-        for (const s of all.filter((x) => !term || x.name.toLowerCase().includes(term)).slice(0, 300)) {
-          list.appendChild(button(s.name, "dl-folder", () => openShortcutSheet(s)));
-        }
-      };
-      q.addEventListener("input", render);
-      void (async () => {
+      const del = checkRow("Also delete the game's Windows files (C: drive). Saves and settings kept there are lost.", false);
+      del.lab.hidden = !d.has_prefix;
+      const msg = note("");
+      const go = button("Remove from Steam", "btn-danger", async () => {
+        go.disabled = true;
         try {
-          const data = await apiJson("/api/steam/shortcuts");
+          const r = await postJson(`/api/steam/shortcuts/${encodeURIComponent(d.appid)}/remove`, { delete_prefix: del.box.checked });
+          void loadLibrary(true);
           if (!alive()) return;
-          all = data.shortcuts || [];
-          setNote(status, `${all.length} non-Steam shortcuts, recently played first. Add new ones from Files (⋯ on a game folder or .exe).`);
-          render();
+          closeSheet();
+          showToast(r.warning || `“${d.name}” is no longer in Steam.`);
         } catch (e) {
-          setNote(status, e.message, true);
+          go.disabled = false;
+          setNote(msg, e.message, true);
         }
-      })();
+      });
+      body.append(
+        el("p", "card-meta", "Its Steam shortcut goes. The game's own files stay where they are: delete them in Files to get the space back."),
+        del.lab,
+        go,
+        msg
+      );
     });
-  }
-
-  for (const btn of document.querySelectorAll("[data-steam-shortcuts]")) {
-    btn.addEventListener("click", openShortcutsSheet);
   }
 
   fsDownloadBtn.addEventListener("click", () => openDownloadSheet());
+  document.getElementById("home-add").addEventListener("click", openWizard);
+  document.getElementById("home-link").addEventListener("click", () => void openDownloadFromHome());
+  document.getElementById("home-jobs").addEventListener("click", openJobs);
   settingsBtn.addEventListener("click", openSettingsSheet);
 
   async function loadDir(rootId, relPath) {
@@ -2820,16 +3732,13 @@
     if (name === "files" && !fsState.loaded) {
       void loadDir(fsState.root, fsState.path);
     }
+    if (name === "home") void loadLibrary(false);
     updateMonitorSubscription();
     if (name === "input" && !inStatusLoaded) void loadInputStatus();
   }
 
   for (const btn of tabs) {
     btn.addEventListener("click", () => selectTab(btn.dataset.tab));
-  }
-
-  for (const btn of document.querySelectorAll("[data-jump-tab]")) {
-    btn.addEventListener("click", () => selectTab(btn.dataset.jumpTab));
   }
 
   let pingSentAt = 0;
@@ -2840,13 +3749,59 @@
     }
   }
 
-  statusPowerBtn.addEventListener("click", () => {
-    statusPowerBtn.classList.add("pinging");
-    window.setTimeout(() => statusPowerBtn.classList.remove("pinging"), 250);
+  // Home footer: "Connected · <host> · v<version> · <latency> ms"; tap →
+  // a sheet with port, clients and Refresh (the old power button's job).
+  const conn = { state: "wait", host: "", version: "", port: null, clients: null, latency: null, note: "" };
+  function renderFoot() {
+    const bits =
+      conn.state === "ok"
+        ? ["Connected", conn.host, conn.version ? `v${conn.version}` : "", conn.latency ? `${conn.latency} ms` : ""]
+        : conn.state === "err"
+          ? [conn.note || "Can't reach the PC", conn.host]
+          : [conn.note || "Reconnecting…", conn.host];
+    homeFoot.textContent = bits.filter(Boolean).join(" · ");
+    homeFoot.className = `home-foot home-foot-${conn.state}`;
+  }
+
+  function refreshConnection() {
     void loadStatus();
     if (ws && ws.readyState === WebSocket.OPEN) measureLatency();
     else connectWs();
-  });
+  }
+
+  function openConnectionSheet() {
+    openSheet("Connection", (body) => {
+      const alive = sheetGuard();
+      const info = el("div", "conn-grid");
+      const draw = () => {
+        info.replaceChildren();
+        for (const [k, v] of [
+          ["PC", conn.host || "—"],
+          ["Version", conn.version ? `v${conn.version}` : "—"],
+          ["Port", conn.port ?? "—"],
+          ["Phones connected", conn.clients ?? "—"],
+          ["Latency", conn.latency ? `${conn.latency} ms` : "—"],
+        ]) {
+          info.append(el("span", "conn-k", k), el("span", "conn-v", String(v)));
+        }
+      };
+      draw();
+      const msg = note(homeFoot.textContent);
+      const refresh = button("Refresh", "btn-primary", async () => {
+        refresh.disabled = true;
+        refreshConnection();
+        await loadStatus();
+        window.setTimeout(() => {
+          if (!alive()) return;
+          draw();
+          setNote(msg, homeFoot.textContent);
+          refresh.disabled = false;
+        }, 400);
+      });
+      body.append(info, msg, refresh);
+    });
+  }
+  homeFoot.addEventListener("click", openConnectionSheet);
 
   async function loadStatus() {
     try {
@@ -2856,20 +3811,18 @@
         return;
       }
       const data = await res.json();
-      const host = data.hostname || "Console";
-      hostLabel.textContent = host;
-      statusBadge.className = "hero-badge hero-badge-ok";
-      statusMsg.textContent = data.message || "PocketScope ready";
-      statusPort.textContent = String(data.port ?? "—");
-      statusClients.textContent = String(data.clients ?? "—");
-      statusHeadline.textContent = "Gamescope Connected";
-      statusMeta.textContent = `v${data.version || "0.1.0"} · ${host}`;
+      conn.host = data.hostname || "PC";
+      conn.version = data.version || "";
+      conn.port = data.port ?? null;
+      conn.clients = data.clients ?? null;
+      hostLabel.textContent = conn.host;
+      if (conn.state === "err") conn.state = "wait";
+      if (ws && ws.readyState === WebSocket.OPEN) conn.state = "ok";
     } catch {
-      statusBadge.className = "hero-badge hero-badge-err";
-      statusMsg.textContent = "Unable to reach console";
-      statusHeadline.textContent = "Console Unreachable";
-      statusMeta.textContent = "Check LAN connection and try again.";
+      conn.state = "err";
+      conn.note = "Can't reach the PC: check the Wi-Fi";
     }
+    renderFoot();
   }
 
   function connectWs() {
@@ -2879,7 +3832,9 @@
     ws.addEventListener("open", () => {
       reconnectMs = 1000;
       setPill("ok", "Live");
-      statusPowerBtn.classList.add("live");
+      conn.state = "ok";
+      conn.note = "";
+      renderFoot();
       monState.subscribed = false;
       updateMonitorSubscription();
       void loadStatus();
@@ -2892,7 +3847,8 @@
         if (msg.type === "pong") {
           if (pingSentAt > 0) {
             const ms = Math.max(1, Math.round(performance.now() - pingSentAt));
-            statusLatency.textContent = `${ms} ms`;
+            conn.latency = ms;
+            renderFoot();
             pingSentAt = 0;
           }
         } else if (msg.type === "hello" && msg.hostname) {
@@ -2909,24 +3865,26 @@
       }
     });
     ws.addEventListener("close", (ev) => {
-      statusPowerBtn.classList.remove("live");
+
       if (pad.holding) setHold(false); // the server releases held buttons on disconnect
       if (monState.subscribed) {
         monState.subscribed = false;
         setMonPill("wait", "Reconnecting");
       }
-      statusLatency.textContent = "—";
+      conn.latency = null;
       if (ev.code === 4001) {
         setPill("err", "Unpaired");
-        statusBadge.className = "hero-badge hero-badge-err";
-        statusMsg.textContent = "Session rotated";
-        statusHeadline.textContent = "Session Rotated";
-        statusMeta.textContent = "Scan the new QR code in Decky Quick Access Menu.";
+        conn.state = "err";
+        conn.note = "Session rotated: scan the new QR code in Decky's Quick Access Menu";
+        renderFoot();
         return;
       }
       setPill("wait", "Reconnecting");
-      statusBadge.className = "hero-badge hero-badge-wait";
-      statusHeadline.textContent = "Reconnecting…";
+      if (conn.state !== "err") {
+        conn.state = "wait";
+        conn.note = "";
+      }
+      renderFoot();
       renderJobsPill(sortedJobs());
       const delay = reconnectMs;
       reconnectMs = Math.min(reconnectMs * 2, 10000);
@@ -2941,5 +3899,6 @@
 
   void loadStatus();
   void loadJobs(); // the "Needs you" banner shows right after a reload
+  void loadLibrary(false);
   connectWs();
 })();

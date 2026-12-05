@@ -9,9 +9,11 @@ Usage: ``.venv/bin/python scripts/screenshots.py`` (needs ``chromium`` on PATH).
 Writes ``assets/screenshots/{status,files,monitor,input}.png``.
 
 ``--check DIR`` writes the README shots into DIR instead and then walks the
-Phase 8a paths with the test suite's fake Steam (hidden and protected
-folders, Delete → Trash → Undo, Settings, an installer ticked by itself, the
-"Needs you" banner opening the Finish sheet), failing on any JS error.
+Phase 8a paths (hidden and protected folders, Delete → Trash → Undo,
+Settings) and the Phase 9a install hub with the test suite's fake Steam and a
+fake SteamGridDB (new Home, every Add wizard step for an installer and a
+ready-to-play folder, resume from the banner at steps 2 and 3, Trackpad pill,
+Abort from step 2, Library covers, game sheet), failing on any JS error.
 """
 
 from __future__ import annotations
@@ -22,9 +24,11 @@ import json
 import math
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -42,7 +46,7 @@ from pocketscope.jobs import JobManager  # noqa: E402
 from pocketscope.server import PocketScopeServer  # noqa: E402
 from pocketscope.telemetry import TelemetryCollector, TelemetryHub  # noqa: E402
 from test_input import FakeUInput, fast_input  # noqa: E402
-from test_steam_games import FakeProc, FakeSteam, write  # noqa: E402
+from test_steam_games import STEAMID, FakeProc, FakeSteam, write  # noqa: E402
 from test_telemetry import _w, build_amd_handheld  # noqa: E402
 
 PORT = 18797
@@ -87,12 +91,54 @@ async def animate(proc: Path, sysr: Path, stop: asyncio.Event) -> None:
         await asyncio.sleep(0.25)
 
 
+def solid_png(w: int, h: int, rgb: tuple[int, int, int]) -> bytes:
+    raw = b"".join(b"\x00" + bytes(rgb) * w for _ in range(h))
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def svg_thumb(label: str, color: str) -> str:
+    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="200" height="300"><rect width="200" height="300" fill="{color}"/>'
+           f'<text x="100" y="160" font-size="40" text-anchor="middle" fill="white" font-family="sans-serif">{label}</text></svg>')
+    return "data:image/svg+xml;base64," + base64.b64encode(svg.encode()).decode()
+
+
+class DemoSgdb:
+    """SteamGridDB stand-in: two matches, three portraits each (drawable thumbs)."""
+
+    enabled = True
+
+    def __init__(self) -> None:
+        self.fetched: list[str] = []
+
+    async def search(self, query: str) -> list[dict[str, Any]]:
+        return [{"id": 11, "name": "Hollow Quest", "year": 2026, "verified": True},
+                {"id": 12, "name": "Hollow Quest II", "year": 2027, "verified": False}]
+
+    async def assets(self, game_id: Any, kind: str) -> list[dict[str, Any]]:
+        if kind == "icon":
+            return []
+        colors = ["#6C63FF", "#03C6B2", "#B5651D"]
+        return [{"url": f"https://cdn2.steamgriddb.com/{kind}-{game_id}-{i}.png",
+                 "thumb": svg_thumb(f"{kind[:3]} {i + 1}", colors[i])} for i in range(3)]
+
+    async def fetch_image(self, url: str) -> tuple[bytes, str]:
+        self.fetched.append(url)
+        return solid_png(20, 30, (60, 50, 200) if "-1." not in url else (180, 90, 30)), "png"
+
+
 def fake_steam(home: Path, base: Path, fm: FileManager, jobs: JobManager) -> sg.SteamGames:
     """SteamGames answered by the tests' FakeSteam; the installer 'runs' 3 s
-    and leaves a game .exe in its prefix."""
+    and leaves a game .exe in its prefix; portrait artwork lands in the grid
+    folder like Steam's own."""
     steam_root = home / ".local/share/Steam"
     proc = FakeProc(base / "proc")
     fake = FakeSteam(proc, steam_root)
+    grid = steam_root / "userdata" / str(int(STEAMID) - sg.STEAMID64_BASE) / "config" / "grid"
 
     async def on_run(appid: int) -> None:
         await asyncio.sleep(0.3)
@@ -105,7 +151,16 @@ def fake_steam(home: Path, base: Path, fm: FileManager, jobs: JobManager) -> sg.
     fake.on_run = on_run
     games = sg.SteamGames(fm, jobs, steam_root=steam_root, home=home, proc_dir=str(proc.dir),
                           poll_interval=0.1, start_timeout=5)
-    games._js = fake.js  # type: ignore[method-assign]
+
+    async def js(body: str, timeout: float = 10.0, **args: Any) -> Any:
+        res = await fake.js(body, timeout=timeout, **args)
+        if body is sg._JS_ART and args.get("type") == 0:
+            write(grid / f"{args['appid']}p.{args['ext']}", base64.b64decode(args["data"]))
+        return res
+
+    games._js = js  # type: ignore[method-assign]
+    games.fake = fake  # type: ignore[attr-defined]
+    games.grid = grid  # type: ignore[attr-defined]
     return games
 
 
@@ -162,9 +217,11 @@ async def main() -> int:
         ),
         interval=0.25,
     )
+    uinput = FakeUInput()
+    games = fake_steam(home, tmp, fm, jobs)
+    sgdb = DemoSgdb()
     srv = PocketScopeServer(settings, ROOT / "defaults" / "pwa", file_manager=fm, telemetry=hub,
-                            virtual_input=fast_input(FakeUInput()), jobs=jobs,
-                            steam=fake_steam(home, tmp, fm, jobs))
+                            virtual_input=fast_input(uinput), jobs=jobs, steam=games, steamgriddb=sgdb)  # type: ignore[arg-type]
     runner = web.AppRunner(srv.build_app())
     await runner.setup()
     await web.TCPSite(runner, "127.0.0.1", PORT).start()
@@ -234,9 +291,10 @@ async def main() -> int:
             await shot("input")
             if check_dir:
                 await check_8a(js, shot, tab, home)
+                await check_9a(js, shot, tab, home, games, sgdb, uinput)
                 if console_errors:
                     raise RuntimeError(f"console errors: {console_errors}")
-                print("8a check: OK, no JS errors")
+                print("8a + 9a check: OK, no JS errors")
     finally:
         stop.set()
         anim.cancel()
@@ -299,55 +357,6 @@ async def check_8a(js: Any, shot: Any, tab: Any, home: Path) -> None:
     await asyncio.sleep(0.2)
     await js("__t.click('#fs-sheet-body button', 'Move to Trash')")
     await asyncio.sleep(0.5)
-    # Add to Steam on the installer: box ticked by itself, clean name.
-    await js("__t.rowMore('setup_hollow_quest_v1.2_(67890).exe')")
-    await asyncio.sleep(0.3)
-    expect("Run in a game" not in await js("__t.sheetText()"), "no Run-in-prefix in the Files menu")
-    await js("__t.click('#fs-sheet-body button', 'Add to Steam')")
-    await asyncio.sleep(1.2)
-    expect(await js("document.querySelector('#fs-sheet-body input.input-text').value") == "Hollow Quest",
-           "name comes out clean")
-    expect(await js("document.querySelector('#fs-sheet-body .in-check input').checked"), "installer box ticked")
-    expect("Start the installer" in await js("__t.sheetText()"), "button says Start the installer")
-    await shot("8a-add-installer")
-    await js("__t.click('#fs-sheet-body button', 'Start the installer')")
-    await asyncio.sleep(1.2)
-    await js("document.getElementById('jobs-close').click()")
-    banner = await js("document.getElementById('needs-banner').hidden ? '' : document.getElementById('needs-banner').textContent")
-    expect("installer is running" in banner, f"banner while running: {banner!r}")
-    await tab("monitor", 0.3)
-    await shot("8a-banner-running")
-    for _ in range(40):
-        banner = await js("document.getElementById('needs-banner').textContent")
-        if "Pick the game file" in banner:
-            break
-        await asyncio.sleep(0.25)
-    expect("Pick the game file" in banner, f"banner at pick_exe: {banner!r}")
-    await shot("8a-banner-pick")
-    # A reload still shows it (jobs load at page start).
-    await js("location.reload()")
-    await asyncio.sleep(1.5)
-    await js(_JS_HELPERS)
-    expect("Pick the game file" in await js("document.getElementById('needs-banner').textContent"),
-           "banner back right after a reload")
-    await js("document.getElementById('jobs-pill').click()")
-    await asyncio.sleep(0.3)
-    await js("document.getElementById('needs-banner').click()")
-    await asyncio.sleep(1.0)
-    expect((await js("__t.sheet()")).startswith("Finish"), "banner opens the Finish sheet")
-    on_top = await js(
-        "(() => { const r = document.querySelector('#fs-sheet-body').getBoundingClientRect();"
-        " const e = document.elementFromPoint(r.left + r.width / 2, r.top + 10);"
-        " return Boolean(e && e.closest('#fs-sheet-backdrop')); })()"
-    )
-    expect(on_top, "Finish sheet is on top (Jobs drawer closed)")
-    txt = await js("__t.sheetText()")
-    expect("Use this file" in txt and "C: drive" in txt, "Finish sheet words")
-    await shot("8a-finish")
-    await js("__t.click('#fs-sheet-body button', 'Use this file')")
-    await asyncio.sleep(1.0)
-    expect(await js("document.getElementById('needs-banner').hidden"), "banner gone after Finish")
-    await js("document.getElementById('fs-sheet-close').click()")
     # Settings: switch + trash size; switch on → dot folders back.
     await tab("files", 0.3)
     await js("document.getElementById('settings-btn').click()")
@@ -365,16 +374,247 @@ async def check_8a(js: Any, shot: Any, tab: Any, home: Path) -> None:
     expect(".config" in names and ".local" in names, "switch shows dot folders")
     expect(".local" in await js("__t.locked()"), ".local is locked (Steam inside)")
     await shot("8a-files-hidden-on")
-    # Steam games → shortcut: Advanced box, no "· prefix".
+
+
+
+async def check_9a(js: Any, shot: Any, tab: Any, home: Path, games: Any, sgdb: DemoSgdb, uinput: Any) -> None:
+    """The install hub from the phone: Home, the Add wizard (installer and
+    ready paths, resume, Trackpad pill, Abort), Library, game sheet."""
+    fake = games.fake
+
+    def expect(cond: bool, what: str) -> None:
+        if not cond:
+            raise AssertionError(what)
+        print(f"  ok: {what}")
+
+    async def until(expr: str, what: str, timeout: float = 10.0) -> None:
+        for _ in range(int(timeout / 0.2)):
+            if await js(expr):
+                return
+            await asyncio.sleep(0.2)
+        raise AssertionError(f"timed out: {what} ({await js('__t.sheetText ? __t.sheetText() : \"\"')!r})")
+
+    async def sheet_text() -> str:
+        # Lower case: kickers and the step counter are upper-cased by CSS.
+        return await js("__t.sheet() ? __t.sheetText().toLowerCase() : ''")
+
+    async def main_text() -> str:
+        # The wizard's visible words outside closed or open Advanced boxes.
+        return await js(
+            "(() => { const v = document.querySelector('#fs-sheet-body .wiz-view'); if (!v) return '';"
+            " const c = v.cloneNode(true); c.querySelectorAll('details').forEach((d) => d.remove()); return c.textContent; })()"
+        )
+
+    async def on_top(sel: str) -> bool:
+        return await js(
+            f"(() => {{ const t = document.querySelector('{sel}'); if (!t) return false; const r = t.getBoundingClientRect();"
+            " const e = document.elementFromPoint(r.left + r.width / 2, r.top + Math.min(10, r.height / 2));"
+            " return Boolean(e && (e === t || t.contains(e))); })()"
+        )
+
+    async def close() -> None:
+        await js("document.getElementById('fs-sheet-close').click()")
+        await asyncio.sleep(0.3)
+
+    def words_ok(text: str) -> bool:
+        low = text.lower()
+        return "prefix" not in low and "proton" not in low and "compat" not in low and "ld_preload" not in low
+
+    await js(_JS_HELPERS)
+    await tab("home", 0.8)
+    txt = await js("document.getElementById('tab-home').innerText.toLowerCase()")
+    expect("add a game or app" in txt and "library" in txt and "no games yet" in txt, "Home: Add button and empty Library")
+    expect("get from link" in txt and "jobs" in txt, "Home: Get from link and Jobs")
+    expect(not await js("Boolean(document.querySelector('.hero-card, #status-power-btn, .cap-card'))"), "no hero card or power button")
+    foot = await js("document.getElementById('home-foot').textContent")
+    expect(foot.startswith("Connected") and "steamdeck" in foot and "ms" in foot, f"footer line: {foot!r}")
+    expect(await js("document.querySelectorAll('.tabbar .tab').length") == 4, "bottom nav keeps 4 tabs")
+    await shot("9a-home-empty")
+    await js("document.getElementById('home-foot').click()")
+    await asyncio.sleep(0.4)
+    txt = await sheet_text()
+    expect("port" in txt and "8795" in txt and "refresh" in txt, "footer → Connection sheet with port and Refresh")
+    await close()
+
+    # 1. Installer, from Home.
+    await js("document.getElementById('home-add').click()")
+    await asyncio.sleep(0.4)
+    expect("what do you want to add?" in await sheet_text(), "step 0: What do you want to add?")
+    expect(await js("document.querySelector('.sheet').classList.contains('sheet-full')"), "wizard is a full-height sheet")
+    await shot("9a-w0-start")
+    await js("__t.click('#fs-sheet-body .opt-card', 'A game I downloaded')")
+    await until("__t.sheetText().toLowerCase().includes('downloads')", "picker opens in Downloads")
+    await asyncio.sleep(0.4)
+    expect(await js("document.querySelector('#fs-sheet-body .st-path').textContent.trim()") == "Home / Downloads",
+           "picker starts in Downloads")
+    await shot("9a-w-pick")
+    await js("__t.click('#fs-sheet-body .wiz-entry', 'setup_hollow_quest')")
+    await until("__t.sheetText().toLowerCase().includes('this is an installer')", "step 1 says installer")
+    txt = await sheet_text()
+    expect("step 1 of 5" in txt and await js("__t.sheet()") == "Add Hollow Quest", "step 1 of 5, clean name in the title")
+    expect("install it" in txt and "no, this is the game itself" in txt, "Install it + 'No, this is the game itself'")
+    expect(not await js("document.querySelector('#fs-sheet-body details').open"), "Advanced closed")
+    await shot("9a-w1-installer")
+    await js("__t.click('#fs-sheet-body button', 'Install it')")
+    await until("__t.sheetText().toLowerCase().includes('installing on the pc')", "step 2")
+    txt = await sheet_text()
+    expect("step 2 of 5" in txt and "trackpad" in txt and "abort and remove the shortcut" in txt, "step 2 parts")
+    expect(words_ok(await main_text()), "step 2: no Proton/prefix words")
+    await shot("9a-w2-installing")
+    before = len(uinput.frames)
+    await js("__t.click('#fs-sheet-body .wiz-keys button', '←')")
+    await asyncio.sleep(0.4)
+    await js("__t.click('#fs-sheet-body .wiz-keys button', '⇧ Tab')")
+    await asyncio.sleep(0.5)
+    events = [e for f in uinput.frames[before:] for e in f]
+    expect((1, 105, 1) in events, "← sends the key Left (KEY_LEFT)")
+    expect((1, 42, 1) in events and (1, 15, 1) in events, "⇧ Tab sends Shift+Tab")
+    # Close, then resume from the banner at step 2.
+    await close()
+    banner = await js("document.getElementById('needs-banner').textContent")
+    expect("running on the PC" in banner, f"banner while running: {banner!r}")
+    await js("document.getElementById('needs-banner').click()")
+    await asyncio.sleep(0.5)
+    expect("installing on the pc" in await sheet_text(), "banner resumes the wizard at step 2")
+    # Trackpad: Input tab + pill; the wizard waits for the user there.
+    await js("__t.click('#fs-sheet-body button', 'Trackpad')")
+    await asyncio.sleep(0.4)
+    expect(await js("!document.getElementById('tab-input').hidden"), "Trackpad opens the Input tab")
+    expect(await js("document.getElementById('wiz-pill').textContent") == "‹ Back to the install", "pill: Back to the install")
+    expect(await js("document.getElementById('needs-banner').hidden"), "the pill takes the banner's place")
+    expect(await on_top("#wiz-pill"), "pill is on top")
+    pad = await js("(() => { const p = document.getElementById('wiz-pill').getBoundingClientRect();"
+                   " const t = document.getElementById('in-pad').getBoundingClientRect(); return p.bottom <= t.top || p.top >= t.bottom; })()")
+    expect(pad, "pill doesn't cover the trackpad")
+    await shot("9a-pill")
+    await until("document.getElementById('wiz-pill').textContent.includes('pick the game file')", "pill says finished", 12)
+    expect(await js("__t.sheet()") == "", "the wizard did not jump in while on the Input tab")
+    await shot("9a-pill-finished")
+    await js("document.getElementById('wiz-pill').click()")
+    await until("__t.sheetText().toLowerCase().includes('hollowquest.exe')", "step 3 finds the game file")
+    txt = await sheet_text()
+    expect("which file starts the game?" in txt and "step 3 of 5" in txt and "use this" in txt, "step 3 parts")
+    expect(await js("document.getElementById('wiz-pill').hidden"), "pill gone")
+    expect(not await js("document.getElementById('needs-banner').hidden"), "banner back while the install still needs the user")
+    await shot("9a-w3-gamefile")
+    # Close, then resume from the banner at step 3.
+    await close()
+    await js("document.getElementById('jobs-pill').click()")
+    await asyncio.sleep(0.3)
+    await js("document.getElementById('needs-banner').click()")
+    await until("__t.sheetText().toLowerCase().includes('which file starts the game?')", "banner resumes at step 3")
+    expect(await on_top("#fs-sheet-body"), "wizard on top of the Jobs drawer")
+    await asyncio.sleep(0.6)
+    await js("__t.click('#fs-sheet-body button', 'Use this')")
+    await until("__t.sheetText().toLowerCase().includes('name and cover')", "step 4")
+    expect(await js("document.querySelector('#fs-sheet-body input.input-text').value") == "Hollow Quest", "step 4 name")
+    expect("step 4 of 5" in await sheet_text() and "finish" in await sheet_text(), "step 4 of 5 with Finish")
+    await until("__t.sheetText().toLowerCase().includes('cover: hollow quest (2026)')", "top cover found by itself")
+    expect(await js("Boolean(document.querySelector('.wiz-cover img'))"), "cover preview shown")
+    expect(not sgdb.fetched, "nothing applied before the shortcut is finished")
+    await shot("9a-w4-name")
+    await js("__t.click('#fs-sheet-body button', 'Change cover')")
+    await until("document.querySelectorAll('#fs-sheet-body .dl-folder').length >= 2", "cover search results")
+    await js("__t.click('#fs-sheet-body .dl-folder', 'Hollow Quest (2026)')")
+    await until("document.querySelectorAll('#fs-sheet-body .st-art').length === 3", "portraits listed")
+    await js("document.querySelectorAll('#fs-sheet-body .st-art')[1].click()")
+    await asyncio.sleep(0.3)
+    await shot("9a-w4-change-cover")
+    words = await main_text()
+    expect(words_ok(words), "step 4: no Proton/prefix words")
+    await js("__t.click('#fs-sheet-body button', 'Finish')")
+    await until("__t.sheetText().toLowerCase().includes('is in your steam library')", "step 5", 12)
+    appid = next(a for a, sc in fake.shortcuts.items() if "HollowQuest.exe" in sc["exe"])
+    expect(fake.shortcuts[appid]["name"] == "Hollow Quest", "Finish renamed the shortcut")
+    expect("https://cdn2.steamgriddb.com/capsule-11-1.png" in sgdb.fetched
+           and "https://cdn2.steamgriddb.com/capsule-11-0.png" not in sgdb.fetched, "the chosen portrait was applied, not the top one")
+    expect("https://cdn2.steamgriddb.com/wide-11-0.png" in sgdb.fetched, "the other kinds got the top image")
+    expect((games.grid / f"{appid}p.png").exists(), "Steam got the portrait")
+    expect("step 5 of 5" in await sheet_text(), "step 5 of 5")
+    await until("(document.querySelector('.wiz-done-cover img') || {}).naturalWidth > 0", "done screen shows the cover")
+    await shot("9a-w5-done")
+    runs = fake.names().count("_JS_RUN")
+    await js("__t.click('#fs-sheet-body button', 'Play now')")
+    await until("__t.sheetText().toLowerCase().includes('started')", "Play now")
+    expect(fake.names().count("_JS_RUN") == runs + 1 and fake.calls[-1][1]["appid"] == appid, "Play now runs the new shortcut")
+    expect(await js("document.getElementById('needs-banner').hidden"), "banner gone after Finish")
+    await js("__t.click('#fs-sheet-body button', 'Close')")
+    await asyncio.sleep(0.3)
+
+    # 2. Ready-to-play folder, from Files ⋯.
+    await tab("files", 0.4)
+    await js("document.querySelector('#fs-breadcrumbs button')?.click()")
+    await asyncio.sleep(0.5)
+    expect(await js("document.querySelectorAll('#fs-list .fs-ico').length") == await js("document.querySelectorAll('#fs-list .fs-row').length"),
+           "Files rows have icons")
+    expect(not await js("/\\b(DIR|FILE|ARC|TOR)\\b/.test(document.getElementById('fs-list').innerText)"), "no DIR/FILE badges")
+    await js("__t.click('#fs-list .fs-row-main', 'Games')")
+    await asyncio.sleep(0.5)
+    await shot("9a-files-icons")
+    await js("__t.rowMore('Hollow Quest v1.2 (GOG)')")
+    await asyncio.sleep(0.3)
+    await js("__t.click('#fs-sheet-body button', 'Add to Steam')")
+    await until("__t.sheetText().toLowerCase().includes('ready to play')", "ready path: step 1")
+    txt = await sheet_text()
+    expect("step 1 of 3" in txt and "hollowquest.exe" in txt and "windows game (runs with proton)" in txt, "ready: step 1 of 3, kind line")
+    await shot("9a-ready-1")
+    await js("__t.click('#fs-sheet-body button', 'Next')")
+    await until("__t.sheetText().toLowerCase().includes('name and cover')", "ready skips straight to name and cover")
+    expect("step 2 of 3" in await sheet_text() and "add to steam" in await sheet_text(), "ready: step 2 of 3 with Add to Steam")
+    await until("__t.sheetText().toLowerCase().includes('cover: ')", "ready: cover found")
+    fetched = len(sgdb.fetched)
+    await js("__t.click('#fs-sheet-body .wiz-cover-side button', 'No cover')")
+    await asyncio.sleep(0.2)
+    expect(await js("!document.querySelector('.wiz-cover img')"), "No cover shows the name tile")
+    await js("__t.click('#fs-sheet-body button', 'Add to Steam')")
+    await until("__t.sheetText().toLowerCase().includes('is in your steam library')", "ready: done")
+    expect(len(sgdb.fetched) == fetched, "No cover: nothing applied")
+    expect("step 3 of 3" in await sheet_text(), "ready: step 3 of 3")
+    await shot("9a-ready-done")
+    await js("__t.click('#fs-sheet-body button', 'Close')")
+    await asyncio.sleep(0.3)
+
+    # 3. Abort from step 2.
+    count = len(fake.shortcuts)
     await tab("home", 0.3)
-    await js("document.querySelector('[data-steam-shortcuts]').click()")
-    await asyncio.sleep(1.0)
-    expect("prefix" not in await js("__t.sheetText()"), "shortcut list without '· prefix'")
-    await js("__t.click('#fs-sheet-body button', 'Hollow Quest')")
-    await asyncio.sleep(1.0)
-    txt = await js("__t.sheetText()")
-    expect("Advanced" in txt and "Run a patch" not in txt, "Run a patch… hidden under a closed Advanced")
-    await shot("8a-shortcut")
+    await js("document.getElementById('home-add').click()")
+    await asyncio.sleep(0.3)
+    await js("__t.click('#fs-sheet-body .opt-card', 'A game I downloaded')")
+    await until("__t.sheetText().toLowerCase().includes('setup_hollow_quest')", "picker again")
+    await js("__t.click('#fs-sheet-body .wiz-entry', 'setup_hollow_quest')")
+    await until("__t.sheetText().toLowerCase().includes('install it')", "installer again")
+    await js("__t.click('#fs-sheet-body button', 'Install it')")
+    await until("__t.sheetText().toLowerCase().includes('installing on the pc')", "step 2 again")
+    expect(len(fake.shortcuts) == count + 1, "installer shortcut made")
+    await js("__t.click('#fs-sheet-body button', 'Abort and remove the shortcut')")
+    await asyncio.sleep(0.2)
+    await shot("9a-w2-abort")
+    await js("__t.click('#fs-sheet-body button', 'Yes, remove it')")
+    await until("!__t.sheet()", "abort closes the wizard", 30)
+    expect(len(fake.shortcuts) == count, "Abort removed the installer's shortcut")
+    expect("aborted" in (await js("(document.querySelector('.toast') || {}).textContent || ''")).lower(), "toast says aborted")
+    await until("document.getElementById('needs-banner').hidden", "no banner after Abort")
+
+    # 4. Library and game sheet.
+    await until("document.querySelectorAll('#lib-grid .lib-tile').length === 2", "Library shows both games")
+    await until("Array.from(document.querySelectorAll('#lib-grid img')).some((i) => i.naturalWidth > 0)", "a cover loads in the Library")
+    expect(await js("document.querySelectorAll('#lib-grid img').length") == 1, "one cover, one name tile")
+    await shot("9a-home-library")
+    await js("document.querySelector('#lib-grid .lib-tile img').closest('button').click()")
+    await until("__t.sheetText().toLowerCase().includes('windows game')", "game sheet with kind line")
+    txt = await sheet_text()
+    expect("play" in txt and "change cover" in txt and "rename" in txt, "game sheet: Play, Change cover, Rename")
+    expect("remove from steam" not in txt and "c: drive" not in txt, "Remove and C: drive only under the closed Advanced")
+    await shot("9a-game")
+    await js("document.querySelector('#fs-sheet-body details').open = true")
+    await js("__t.click('#fs-sheet-body button', 'Remove from Steam')")
+    await asyncio.sleep(0.3)
+    expect((await js("__t.sheet()")).startswith("Remove Hollow Quest"), "Remove asks first")
+    expect(not await js("document.querySelector('#fs-sheet-body input[type=checkbox]').checked"),
+           "'Also delete the game's Windows files' unticked")
+    expect(await on_top("#fs-sheet-body"), "confirm sheet on top")
+    await shot("9a-remove")
+    await close()
 
 
 if __name__ == "__main__":

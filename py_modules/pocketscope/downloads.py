@@ -1053,8 +1053,9 @@ class DownloadManager:
         if len(placed) == 1 and placed[0].is_file() and not mode:
             # "Open folder" lands next to the file.
             target = self._rel(root_real, placed[0].parent)
+        archives: list[Path] = []
+        extracted: list[Path] = []
         if mode:
-            archives: list[Path] = []
             for p in placed:
                 if p.is_dir():
                     for sub in sorted(p.rglob("*")):
@@ -1069,6 +1070,7 @@ class DownloadManager:
                            detail=f"Extracting {arc.name} ({idx}/{len(archives)})…")
                 ctx.log(f"Auto-extract {arc.name} ({mode})")
                 out = await extract_archive(self.files, arc, arc.parent, mode, ctx)
+                extracted.append(out)
                 done.append(out.name if mode == "folder" else arc.name)
                 if delete:
                     for vol in _archive_volumes(arc):
@@ -1085,7 +1087,14 @@ class DownloadManager:
                 ctx.log("Auto-extract: no archive in this download")
         if meta.get("seeding"):
             detail = f"{detail} · seeding"
-        return {"target": target, "detail": detail}
+        # The one thing this download added (a game folder or file), for the
+        # job card's "Add to Steam…"; none when it placed several.
+        added, added_dir = "", False
+        if len(placed) == 1 and not (mode == "here" and archives):
+            item = extracted[0] if mode == "folder" and len(extracted) == 1 else placed[0]
+            if item.exists():
+                added, added_dir = self._rel(root_real, item), item.is_dir()
+        return {"target": target, "detail": detail, "meta": {"added": added, "added_dir": added_dir}}
 
     # ----------------------------------------------------------------- HTTP
 

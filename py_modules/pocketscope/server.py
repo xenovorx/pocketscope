@@ -210,6 +210,10 @@ class PocketScopeServer:
         app.router.add_post("/api/steam/shortcuts", self._handle_steam_add)
         app.router.add_get("/api/steam/shortcuts/{appid}", self._handle_steam_shortcut)
         app.router.add_post("/api/steam/shortcuts/{appid}/artwork", self._handle_steam_artwork)
+        app.router.add_get("/api/steam/shortcuts/{appid}/cover", self._handle_steam_cover)
+        app.router.add_post("/api/steam/shortcuts/{appid}/play", self._handle_steam_play)
+        app.router.add_post("/api/steam/shortcuts/{appid}/rename", self._handle_steam_rename)
+        app.router.add_post("/api/steam/shortcuts/{appid}/remove", self._handle_steam_remove)
         app.router.add_post("/api/steam/install/start", self._handle_install_start)
         app.router.add_post("/api/steam/install/scan", self._handle_install_scan)
         app.router.add_post("/api/steam/install/finish", self._handle_install_finish)
@@ -743,6 +747,48 @@ class PocketScopeServer:
         except (FileError, SteamError) as exc:
             return self._steam_error(exc)
 
+    async def _handle_steam_cover(self, request: web.Request) -> web.StreamResponse:
+        """A non-Steam shortcut's portrait cover. ``no-cache`` + an mtime ETag:
+        the phone asks again each time but gets a 304 until Change cover."""
+        try:
+            path = await self.steam.cover_file(request.match_info.get("appid", ""))
+            st = await asyncio.to_thread(path.stat)
+        except (FileError, SteamError) as exc:
+            return self._steam_error(exc)
+        except OSError:
+            return web.json_response({"error": "No cover"}, status=404, headers={"Cache-Control": "no-store"})
+        etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+        headers = {"Cache-Control": "no-cache", "ETag": etag}
+        if etag in [t.strip() for t in request.headers.get("If-None-Match", "").split(",")]:
+            return web.Response(status=304, headers=headers)
+        ext = path.suffix.lower()
+        headers["Content-Type"] = {".png": "image/png", ".webp": "image/webp"}.get(ext, "image/jpeg")
+        data = await asyncio.to_thread(path.read_bytes)
+        return web.Response(body=data, headers=headers)
+
+    async def _handle_steam_play(self, request: web.Request) -> web.StreamResponse:
+        try:
+            return self._ok(await self.steam.play(request.match_info.get("appid", "")))
+        except (FileError, SteamError) as exc:
+            return self._steam_error(exc)
+
+    async def _handle_steam_rename(self, request: web.Request) -> web.StreamResponse:
+        try:
+            body = await self._read_json_body(request)
+            return self._ok(await self.steam.rename(request.match_info.get("appid", ""), str(body.get("name", ""))))
+        except (FileError, SteamError) as exc:
+            return self._steam_error(exc)
+
+    async def _handle_steam_remove(self, request: web.Request) -> web.StreamResponse:
+        try:
+            body = await self._read_json_body(request)
+            res = await self.steam.remove(
+                request.match_info.get("appid", ""), delete_prefix=bool(body.get("delete_prefix", False))
+            )
+            return self._ok(res)
+        except (FileError, SteamError) as exc:
+            return self._steam_error(exc)
+
     async def _handle_install_start(self, request: web.Request) -> web.StreamResponse:
         try:
             body = await self._read_json_body(request)
@@ -777,6 +823,7 @@ class PocketScopeServer:
                 str(body.get("root", "") or ""),
                 str(body.get("path", "") or ""),
                 path=str(body.get("exe", "") or ""),
+                name=str(body.get("name", "") or ""),
             )
             return self._ok(res)
         except (FileError, SteamError) as exc:
@@ -815,12 +862,15 @@ class PocketScopeServer:
 
     async def _handle_steam_artwork(self, request: web.Request) -> web.StreamResponse:
         """Body ``{kind, url}`` applies one SteamGridDB image; ``{game_id}``
-        applies the top-rated image of every kind."""
+        applies the top-rated image of every kind (``pick`` overrides some)."""
         try:
             body = await self._read_json_body(request)
             # A real non-Steam shortcut before anything is downloaded or written.
             appid = await self.steam.require_shortcut(request.match_info.get("appid", ""))
             if body.get("game_id") is not None:
+                # ``pick`` {kind: url}: images chosen in the Add wizard before
+                # the shortcut existed; the other kinds get the top image.
+                picks = body.get("pick") if isinstance(body.get("pick"), dict) else {}
                 applied: list[str] = []
                 missing: list[str] = []
                 failed: list[dict[str, str]] = []
@@ -828,11 +878,14 @@ class PocketScopeServer:
                     if kind not in SGDB_KINDS:
                         continue
                     try:
-                        assets = await self.sgdb.assets(body.get("game_id"), kind)
-                        if not assets:
-                            missing.append(kind)
-                            continue
-                        data, ext = await self.sgdb.fetch_image(assets[0]["url"])
+                        url = str(picks.get(kind) or "")
+                        if not url:
+                            assets = await self.sgdb.assets(body.get("game_id"), kind)
+                            if not assets:
+                                missing.append(kind)
+                                continue
+                            url = assets[0]["url"]
+                        data, ext = await self.sgdb.fetch_image(url)
                         await self.steam.set_artwork(appid, kind, data, ext)
                         applied.append(kind)
                     except (FileError, SteamError) as exc:

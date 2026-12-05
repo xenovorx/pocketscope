@@ -111,7 +111,7 @@ class FakeSteam:
                 ]
             }
         if name == "_JS_LIST":
-            return [{"appid": a, "name": s["name"], "last_played": 0} for a, s in self.shortcuts.items()]
+            return [{"appid": a, "name": s["name"], "last_played": s.get("last_played", 0)} for a, s in self.shortcuts.items()]
         if name == "_JS_GET":
             if args["appid"] not in self.shortcuts:
                 raise SteamError(502, f"Steam: Error: Not a non-Steam shortcut: {args['appid']}")
@@ -137,13 +137,19 @@ class FakeSteam:
             }
             return dict(self.shortcuts[appid])
         if name == "_JS_REPOINT":
+            if args["appid"] not in self.shortcuts:
+                raise SteamError(502, f"Steam: Error: Not a non-Steam shortcut: {args['appid']}")
             sc = self.shortcuts[args["appid"]]
             if args.get("exe"):
                 sc["exe"] = f'"{args["exe"]}"'
             if args.get("start_dir"):
                 sc["start_dir"] = args["start_dir"]
+            if args.get("name"):
+                sc["name"] = args["name"]
             return dict(sc)
         if name == "_JS_RUN":
+            if args["appid"] not in self.shortcuts:
+                raise SteamError(502, f"Steam: Error: Not a non-Steam shortcut: {args['appid']}")
             if self.on_run:
                 asyncio.get_running_loop().create_task(self.on_run(args["appid"]))
             return True

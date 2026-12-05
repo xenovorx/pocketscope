@@ -347,6 +347,45 @@ def find_steam_root(home: Path | None = None) -> Path | None:
     return None
 
 
+COVER_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+IDS_TTL = 60.0
+
+
+def parse_compat_mapping(text: str) -> dict[int, str]:
+    """``CompatToolMapping`` of Steam's ``config/config.vdf``: appid → tool
+    name. Steam writes the tool of every shortcut that has one there (checked
+    on CachyGaming 2026-12-04: all 13 Proton shortcuts, explicit names)."""
+    start = text.find('"CompatToolMapping"')
+    if start < 0:
+        return {}
+    brace = text.find("{", start)
+    if brace < 0:
+        return {}
+    depth = 0
+    end = len(text)
+    for i in range(brace, len(text)):
+        ch = text[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                end = i
+                break
+    block = text[brace + 1 : end]
+    out: dict[int, str] = {}
+    for m in re.finditer(r'"(\d+)"\s*\{([^{}]*)\}', block):
+        name = re.search(r'"name"\s*"([^"]*)"', m.group(2))
+        out[int(m.group(1))] = name.group(1) if name else ""
+    return out
+
+
+def _kind_from_tool(tool: str | None) -> str | None:
+    if tool is None:
+        return None
+    return "linux" if tool.startswith("steamlinuxruntime") else "windows"
+
+
 def _clean_name(name: str) -> str:
     name = re.sub(r"[\x00-\x1f\x7f]", "", str(name or "")).strip()
     if not name:
@@ -562,6 +601,13 @@ class SteamGames:
         # server then retries ``cleanup_pending`` until none is left).
         self.on_cleanup_needed: Any = None
         self._tools_cache: tuple[float, dict[str, Any]] | None = None
+        # Library: the shortcut appids (so the cover route needs no CEF call
+        # per image), the grid folder, and the kind of shortcuts added here
+        # (Steam writes ``config.vdf`` later than the shortcut appears).
+        self._ids_cache: tuple[float, set[int]] | None = None
+        self._ids_refresh: asyncio.Future[set[int]] | None = None
+        self._grid_cache: Path | None = None
+        self._kinds: dict[int, str] = {}
         self._lock = asyncio.Lock()
 
     # ------------------------------------------------------------- plumbing
@@ -595,7 +641,8 @@ class SteamGames:
         account = int(steamid) - STEAMID64_BASE
         if account <= 0:
             raise SteamError(503, "Unexpected Steam ID")
-        return self.steam_root() / "userdata" / str(account) / "config" / "grid"
+        self._grid_cache = self.steam_root() / "userdata" / str(account) / "config" / "grid"
+        return self._grid_cache
 
     @staticmethod
     def _check_appid(appid: Any) -> int:
@@ -676,9 +723,53 @@ class SteamGames:
 
     async def list_shortcuts(self) -> list[dict[str, Any]]:
         items = await self._js(_JS_LIST, timeout=8.0)
-        return await asyncio.to_thread(self._with_prefixes, items or [])
+        grid: Path | None = self._grid_cache
+        if grid is None:
+            try:
+                grid = await self._grid_dir()
+            except SteamError:
+                grid = None  # no covers, the list still works
+        out = await asyncio.to_thread(self._decorate, items or [], grid)
+        self._ids_cache = (time.monotonic(), {s["appid"] for s in out})
+        return out
 
-    def _with_prefixes(self, items: list[Any]) -> list[dict[str, Any]]:
+    def _read_compat_mapping(self) -> dict[int, str]:
+        try:
+            text = (self.steam_root() / "config" / "config.vdf").read_text(encoding="utf-8", errors="replace")
+        except (OSError, SteamError):
+            return {}
+        return parse_compat_mapping(text)
+
+    @staticmethod
+    def _covers(grid: Path | None) -> dict[int, tuple[str, int]]:
+        """appid → (file name, mtime) of the newest portrait cover, from one
+        ``os.scandir`` of the grid folder."""
+        covers: dict[int, tuple[str, int]] = {}
+        if grid is None:
+            return covers
+        try:
+            with os.scandir(grid) as it:
+                entries = list(it)
+        except OSError:
+            return covers
+        for entry in entries:
+            stem, ext = os.path.splitext(entry.name)
+            if ext.lower() not in COVER_EXTS or not stem.endswith("p") or not stem[:-1].isdigit():
+                continue
+            try:
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                mtime = int(entry.stat(follow_symlinks=False).st_mtime)
+            except OSError:
+                continue
+            appid = int(stem[:-1])
+            if appid not in covers or mtime >= covers[appid][1]:
+                covers[appid] = (entry.name, mtime)
+        return covers
+
+    def _decorate(self, items: list[Any], grid: Path | None) -> list[dict[str, Any]]:
+        mapping = self._read_compat_mapping()
+        covers = self._covers(grid)
         out = []
         for it in items:
             appid = int((it or {}).get("appid") or 0)
@@ -686,17 +777,74 @@ class SteamGames:
                 continue
             drive_c = self.prefix_drive_c(appid)
             has_prefix = drive_c.is_dir()
+            kind = _kind_from_tool(mapping.get(appid)) or self._kinds.get(appid)
+            if kind is None:
+                kind = "windows" if self.compatdata(appid).is_dir() else "linux"
+            cover = covers.get(appid)
             out.append(
                 {
                     "appid": appid,
                     "name": str(it.get("name") or ""),
                     "last_played": int(it.get("last_played") or 0),
+                    "kind": kind,
+                    "has_cover": cover is not None,
+                    "cover_v": cover[1] if cover else 0,
                     "has_prefix": has_prefix,
                     "prefix": self._loc(drive_c) if has_prefix else None,
                 }
             )
         out.sort(key=lambda s: (-s["last_played"], s["name"].lower()))
         return out
+
+    async def _shortcut_ids(self, appid: int) -> set[int]:
+        """The cached shortcut ids; re-read from Steam (one call) when stale,
+        or when ``appid`` is missing and the cache is more than a few seconds
+        old (a shortcut added from Steam itself)."""
+        now = time.monotonic()
+        cached = self._ids_cache
+        if cached and (now - cached[0] < IDS_TTL) and (appid in cached[1] or now - cached[0] < 5):
+            return cached[1]
+        if self._ids_refresh is not None and not self._ids_refresh.done():
+            # A page of covers asks at once: one Steam call for all of them.
+            return await asyncio.shield(self._ids_refresh)
+        fut: asyncio.Future[set[int]] = asyncio.get_running_loop().create_future()
+        self._ids_refresh = fut
+        try:
+            items = await self._js(_JS_LIST, timeout=8.0)
+            ids = {int((it or {}).get("appid") or 0) for it in items or []} - {0}
+            self._ids_cache = (time.monotonic(), ids)
+            fut.set_result(ids)
+            return ids
+        except BaseException as exc:
+            fut.set_exception(exc)
+            fut.exception()  # mark retrieved when nobody else waits
+            raise
+
+    async def cover_file(self, appid: Any) -> Path:
+        """The portrait cover of a non-Steam shortcut (404 for anything else)."""
+        appid = self._check_appid(appid)
+        if appid not in await self._shortcut_ids(appid):
+            raise FileError(404, "Not a non-Steam shortcut")
+        grid = self._grid_cache or await self._grid_dir()
+        found = await asyncio.to_thread(self._covers_for, grid, appid)
+        if found is None:
+            raise FileError(404, "No cover")
+        return found
+
+    @staticmethod
+    def _covers_for(grid: Path, appid: int) -> Path | None:
+        best: tuple[float, Path] | None = None
+        for ext in COVER_EXTS:
+            p = grid / f"{appid}p{ext}"
+            try:
+                st = p.lstat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if best is None or st.st_mtime >= best[0]:
+                best = (st.st_mtime, p)
+        return best[1] if best else None
 
     async def shortcut(self, appid: Any) -> dict[str, Any]:
         appid = self._check_appid(appid)
@@ -792,6 +940,7 @@ class SteamGames:
                 await asyncio.to_thread(self._move_back, exe, moved_from)
             raise
         self.logger.info("Added Steam shortcut %s (%s, %s)", info.get("appid"), kind, tool or "native")
+        self._remember(info.get("appid"), kind)
         info["exe"] = _unquote(info.get("exe"))
         info["start_dir"] = _unquote(info.get("start_dir"))
         info["kind"] = kind
@@ -833,6 +982,74 @@ class SteamGames:
                 os.chmod(exe, mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
             except OSError as exc:
                 raise FileError(403, f"Cannot make it executable: {exc}") from exc
+
+    def _remember(self, appid: Any, kind: str) -> None:
+        try:
+            num = int(appid)
+        except (TypeError, ValueError):
+            return
+        self._kinds[num] = kind
+        if self._ids_cache:
+            self._ids_cache[1].add(num)
+
+    # ------------------------------------------------------------- library
+
+    def _owning_job(self, appid: int) -> dict[str, Any] | None:
+        """A job that still owns this shortcut: a pending install, or a
+        Run-in-prefix that runs in it or hasn't removed its temp shortcut."""
+        for job in self.jobs.raw_jobs():
+            meta = job.get("meta") or {}
+            kind = job.get("kind")
+            if kind == "steam_install" and int(meta.get("appid") or 0) == appid:
+                if job.get("status") in ACTIVE_STATUSES or meta.get("stage") in INSTALL_PENDING:
+                    return job
+            if kind == "steam_prefix_run" and appid in (int(meta.get("appid") or 0), int(meta.get("temp_appid") or 0)):
+                if job.get("status") in ACTIVE_STATUSES or (meta.get("temp_appid") and not meta.get("temp_removed")):
+                    return job
+        return None
+
+    async def play(self, appid: Any) -> dict[str, Any]:
+        """Start a non-Steam shortcut through Steam (no job: Steam owns it)."""
+        appid = self._check_appid(appid)
+        async with self._lock:
+            await self._check_can_launch()
+            await self._js(_JS_RUN, appid=appid)
+        self.logger.info("Started shortcut %s", appid)
+        return {"ok": True, "appid": appid}
+
+    async def rename(self, appid: Any, name: str) -> dict[str, Any]:
+        appid = self._check_appid(appid)
+        name = _clean_name(name)
+        async with self._lock:
+            info = await self._js(_JS_REPOINT, appid=appid, name=name)
+        info["exe"] = _unquote(info.get("exe"))
+        info["start_dir"] = _unquote(info.get("start_dir"))
+        return {"ok": True, "shortcut": info}
+
+    async def remove(self, appid: Any, delete_prefix: bool = False) -> dict[str, Any]:
+        """Remove a non-Steam shortcut (and, if asked, its compatdata). Refused
+        while it runs or while an install / prefix run still owns it."""
+        appid = self._check_appid(appid)
+        warning = ""
+        deleted = False
+        async with self._lock:
+            await self.require_shortcut(appid)
+            job = self._owning_job(appid)
+            if job is not None:
+                raise FileError(409, f"“{job.get('title') or 'A job'}” still uses this game: finish or abort it first")
+            if await asyncio.to_thread(app_running, appid, self.proc_dir):
+                raise FileError(409, "The game is running: close it first")
+            await self._js(_JS_REMOVE, appid=appid)
+            self._kinds.pop(appid, None)
+            if self._ids_cache:
+                self._ids_cache[1].discard(appid)
+            if delete_prefix:
+                try:
+                    deleted = await asyncio.to_thread(self._delete_compatdata, appid)
+                except OSError as exc:
+                    warning = f"The game's Windows files could not be fully deleted: {exc.strerror or exc}"
+        self.logger.info("Removed shortcut %s%s", appid, " and its prefix" if deleted else "")
+        return {"ok": True, "prefix_deleted": deleted, "warning": warning}
 
     async def set_artwork(self, appid: Any, kind: str, data: bytes, ext: str) -> dict[str, Any]:
         appid = self._check_appid(appid)
@@ -961,6 +1178,7 @@ class SteamGames:
                 default_tool=use_default,
             )
             appid = int(info["appid"])
+            self._remember(appid, "windows")
             tool = tool or str(info.get("compat_tool") or "")
             meta = {
                 "appid": appid,
@@ -1050,7 +1268,9 @@ class SteamGames:
             raise FileError(409, "The installer is still running on the console: close it there first")
         return appid
 
-    async def install_finish(self, job_id: str, root: str = "", rel: str = "", path: str = "") -> dict[str, Any]:
+    async def install_finish(
+        self, job_id: str, root: str = "", rel: str = "", path: str = "", name: str = ""
+    ) -> dict[str, Any]:
         self._install_job(job_id)
         if root:
             exe = self._resolve_file(root, rel)
@@ -1058,11 +1278,16 @@ class SteamGames:
             if not path or not os.path.isabs(path):
                 raise FileError(400, "Pick the game's .exe")
             exe = Path(path)
+        new_name = _clean_name(name) if str(name or "").strip() else ""
         async with self._lock:
             appid = await self._pending_install(job_id)
             exe = self._check_pick(appid, exe)
-            # Same appid and the same tool: the prefix with the installed game stays.
-            info = await self._js(_JS_REPOINT, appid=appid, exe=str(exe), start_dir=str(exe.parent) + "/")
+            # Same appid and the same tool: the prefix with the installed game
+            # stays. ``name`` (optional) renames the shortcut in the same call.
+            info = await self._js(
+                _JS_REPOINT, appid=appid, exe=str(exe), start_dir=str(exe.parent) + "/", name=new_name
+            )
+            extra = {"name": new_name} if new_name else {}
             self.jobs.set_meta(
                 job_id,
                 detail=f"Ready to play: {exe.name}",
@@ -1070,6 +1295,7 @@ class SteamGames:
                 stage="finished",
                 exe=str(exe),
                 keep=None,
+                **extra,
             )
         self.jobs.log(job_id, f"Shortcut now starts {exe}")
         info["exe"] = _unquote(info.get("exe"))
@@ -1083,6 +1309,9 @@ class SteamGames:
         async with self._lock:
             appid = await self._pending_install(job_id)
             await self._js(_JS_REMOVE, appid=appid)
+            self._kinds.pop(appid, None)
+            if self._ids_cache:
+                self._ids_cache[1].discard(appid)
             if delete_prefix:
                 try:
                     deleted = await asyncio.to_thread(self._delete_compatdata, appid)

@@ -390,6 +390,7 @@ class HttpDownloadTest(_Base):
         self.assertEqual((self.root / "game data (2).bin").read_bytes(), self.payload)
         self.assertEqual((self.root / "game data.bin").read_text(), "old")
         self.assertEqual(final["title"], "Download game data.bin")
+        self.assertEqual(final["meta"]["added"], "game data (2).bin")  # the job card's Add to Steam…
         self.assertEqual([p.name for p in self.root.iterdir() if p.name.startswith(".")], [])
         log = "\n".join(self.jobs.read_log(job["id"]) or [])
         self.assertNotIn("SECRET", log)
@@ -464,6 +465,8 @@ class HttpDownloadTest(_Base):
         self.assertEqual((self.root / "pack" / "inner" / "readme.txt").read_text(), "hi")
         self.assertFalse((self.root / "pack.zip").exists())
         self.assertIn("extracted 1", final["detail"])
+        self.assertEqual(final["meta"]["added"], "pack")  # the extracted folder, not the deleted zip
+        self.assertTrue(final["meta"]["added_dir"])
 
     async def test_throttle_applies_while_gaming(self) -> None:
         self.settings.update_user_settings({"speed_limit_kbps": 0, "throttle_limit_kbps": 128})
