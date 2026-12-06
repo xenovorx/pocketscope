@@ -2803,7 +2803,7 @@
           renderDestLabel();
         });
         const info = el("span", "st-cand-text");
-        const subParts = [a.kind === "appimage" ? "AppImage" : a.kind === "flatpak" ? "Flatpak (use Flathub)" : "Archive"];
+        const subParts = [a.kind === "appimage" ? "AppImage" : a.kind === "flatpak" ? "Flatpak (use Flathub)" : "Archive (extracts automatically)"];
         if (a.size) subParts.push(formatBytes(a.size));
         info.append(el("span", "st-cand-name", a.name), el("span", "fs-meta", subParts.join(" · ")));
         lab.append(radio, info);
@@ -2846,10 +2846,11 @@
           return;
         }
         await ensureRoots();
-        if (!wiz.appDest) {
-          wiz.appDest = { root: (fsState.roots[0] || {}).id || "", path: "" };
-        }
-        picker = folderPicker(wiz.appDest, () => renderDestLabel());
+        const draft = wiz.appDest ? { ...wiz.appDest } : { root: (fsState.roots[0] || {}).id || "", path: "" };
+        picker = folderPicker(draft, () => {
+          wiz.appDest = { root: draft.root, path: draft.path };
+          renderDestLabel();
+        });
         pickerHolder.replaceChildren(picker.el, button("Use default folder", "btn-ghost", () => {
           wiz.appDest = null;
           pickerHolder.hidden = true;
