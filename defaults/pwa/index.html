@@ -213,13 +213,19 @@
 
         <div class="lo-saved-head">
           <span class="dl-label">Saved</span>
-          <button id="in-lo-save-toggle" class="btn-ghost lo-mini-btn" type="button">+ Save current</button>
+          <button id="in-lo-save-toggle" class="btn-ghost lo-mini-btn" type="button">+ Add</button>
         </div>
-        <div id="in-lo-save-row" class="lo-inline-row" hidden>
+        <div id="in-lo-save-row" class="lo-save-form" hidden>
           <input id="in-lo-save-label" class="input-text" type="text" maxlength="48"
             placeholder="Preset name (e.g. BepInEx, HDR + NVAPI)"
             autocapitalize="words" autocomplete="off" spellcheck="false">
-          <button id="in-lo-save-btn" class="btn-primary" type="button">Save</button>
+          <input id="in-lo-save-value" class="input-text lo-mono" type="text" maxlength="512"
+            placeholder="Launch options (e.g. PROTON_ENABLE_NVAPI=1 %command%)"
+            autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false">
+          <div class="lo-save-actions">
+            <button id="in-lo-save-cancel" class="btn-ghost" type="button">Cancel</button>
+            <button id="in-lo-save-btn" class="btn-primary" type="button">Save</button>
+          </div>
         </div>
         <div id="in-lo-saved" class="lo-chips"></div>
 

@@ -985,11 +985,19 @@ async def check_launch_options(js: Any, shot: Any, tab: Any, games: Any, fake_cl
     expect(await js("document.getElementById('in-lo-input').value") == "-dx11", "Fix strips bare leading %command%")
     await until("document.getElementById('in-lo-warn').hidden", "Warning hides after Fix")
 
-    # 3. Saved preset add -> apply -> delete
+    # 3. Saved preset + Add standalone -> apply -> delete (without overwriting main box until tapped)
     await js("document.getElementById('in-lo-save-toggle').click()")
-    await js("(() => { document.getElementById('in-lo-save-label').value = 'HDR + NVAPI'; document.getElementById('in-lo-input').value = 'DXVK_HDR=1 PROTON_ENABLE_NVAPI=1 %command%'; document.getElementById('in-lo-input').dispatchEvent(new Event('input')); })()")
+    expect(
+        await js("document.getElementById('in-lo-save-value').value") == "-dx11",
+        "+ Add pre-fills launch options field from main box when valid",
+    )
+    await js("(() => { document.getElementById('in-lo-save-label').value = 'HDR + NVAPI'; document.getElementById('in-lo-save-value').value = 'DXVK_HDR=1 PROTON_ENABLE_NVAPI=1 %command%'; })()")
     await js("document.getElementById('in-lo-save-btn').click()")
     await until("document.querySelectorAll('#in-lo-saved .lo-saved-pill').length === 1", "Saved preset appears")
+    expect(
+        await js("document.getElementById('in-lo-input').value") == "-dx11",
+        "Main box stays untouched after adding standalone preset",
+    )
     await js("document.getElementById('in-lo-clear-steam').click()")
     await js("document.querySelector('#in-lo-saved .lo-saved-apply').click()")
     expect(

@@ -5031,6 +5031,8 @@
   const inLoSaveToggle = document.getElementById("in-lo-save-toggle");
   const inLoSaveRow = document.getElementById("in-lo-save-row");
   const inLoSaveLabel = document.getElementById("in-lo-save-label");
+  const inLoSaveValue = document.getElementById("in-lo-save-value");
+  const inLoSaveCancel = document.getElementById("in-lo-save-cancel");
   const inLoSaveBtn = document.getElementById("in-lo-save-btn");
   const inLoSaved = document.getElementById("in-lo-saved");
   const inLoSteamActions = document.getElementById("in-lo-steam-actions");
@@ -5414,21 +5416,40 @@
   });
 
   inLoSaveToggle.addEventListener("click", () => {
-    inLoSaveRow.hidden = !inLoSaveRow.hidden;
-    if (!inLoSaveRow.hidden) inLoSaveLabel.focus();
+    const opening = inLoSaveRow.hidden;
+    inLoSaveRow.hidden = !opening;
+    if (opening) {
+      const cur = inLoInput.value.trim();
+      if (!inLoSaveValue.value.trim() && cur && !isBareLeadingCommand(cur)) {
+        inLoSaveValue.value = cur;
+      }
+      inLoSaveLabel.focus();
+    }
+  });
+
+  inLoSaveCancel.addEventListener("click", () => {
+    inLoSaveRow.hidden = true;
+    inLoSaveLabel.value = "";
+    inLoSaveValue.value = "";
+    showInError("");
   });
 
   async function saveCurrentPreset() {
     const label = inLoSaveLabel.value.trim();
-    const value = inLoInput.value.trim();
+    const value = inLoSaveValue.value.trim();
     if (!label) {
       showInError("Enter a name for the preset");
       inLoSaveLabel.focus();
       return;
     }
     if (!value) {
-      showInError("Enter launch options before saving a preset");
-      inLoInput.focus();
+      showInError("Enter launch options for the preset");
+      inLoSaveValue.focus();
+      return;
+    }
+    if (isBareLeadingCommand(value)) {
+      showInError("Launch options cannot start with %command%");
+      inLoSaveValue.focus();
       return;
     }
     showInError("");
@@ -5437,9 +5458,10 @@
       const res = await postJson("/api/launch-options/presets", { label, value });
       loState.presets = res.presets || [];
       inLoSaveLabel.value = "";
+      inLoSaveValue.value = "";
       inLoSaveRow.hidden = true;
       renderSavedPresets();
-      inLoStatus.textContent = "Preset saved";
+      inLoStatus.textContent = "Preset added";
     } catch (err) {
       showInError(err.message);
     } finally {
@@ -5448,12 +5470,14 @@
   }
 
   inLoSaveBtn.addEventListener("click", () => void saveCurrentPreset());
-  inLoSaveLabel.addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter") {
-      ev.preventDefault();
-      void saveCurrentPreset();
-    }
-  });
+  for (const field of [inLoSaveLabel, inLoSaveValue]) {
+    field.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        void saveCurrentPreset();
+      }
+    });
+  }
 
   async function loadLaunchPresets(force = false) {
     if (loState.presetsLoaded && !force) return;
