@@ -40,11 +40,17 @@ import aiohttp  # noqa: E402
 from aiohttp import web  # noqa: E402
 
 from pocketscope import steam_games as sg  # noqa: E402
+from pocketscope.apps import AppManager  # noqa: E402
 from pocketscope.auth import SettingsStore  # noqa: E402
+from pocketscope.downloads import DownloadManager  # noqa: E402
 from pocketscope.files import FileManager, FileRoot  # noqa: E402
+from pocketscope.flatpaks import FlatpakManager  # noqa: E402
+from pocketscope.releases import ReleaseResolver  # noqa: E402
 from pocketscope.jobs import JobManager  # noqa: E402
 from pocketscope.server import PocketScopeServer  # noqa: E402
 from pocketscope.telemetry import TelemetryCollector, TelemetryHub  # noqa: E402
+from test_apps import FakeForge, fake_elf  # noqa: E402
+from test_flatpaks import FakeFlatpak  # noqa: E402
 from test_input import FakeUInput, fast_input  # noqa: E402
 from test_steam_games import STEAMID, FakeProc, FakeSteam, write  # noqa: E402
 from test_telemetry import _w, build_amd_handheld  # noqa: E402
@@ -220,8 +226,58 @@ async def main() -> int:
     uinput = FakeUInput()
     games = fake_steam(home, tmp, fm, jobs)
     sgdb = DemoSgdb()
+    dl = DownloadManager(fm, jobs, settings, blocked=lambda _ip: False, game_check=lambda: False)
     srv = PocketScopeServer(settings, ROOT / "defaults" / "pwa", file_manager=fm, telemetry=hub,
-                            virtual_input=fast_input(uinput), jobs=jobs, steam=games, steamgriddb=sgdb)  # type: ignore[arg-type]
+                            virtual_input=fast_input(uinput), jobs=jobs, downloads=dl,
+                            steam=games, steamgriddb=sgdb)  # type: ignore[arg-type]
+    mock_runner = None
+    forge = None
+    fake_fp = None
+    if check_dir:
+        write(home / "Downloads/org.test.Local.flatpakref", b"[Flatpak Ref]\nName=org.test.Local\nUrl=https://dl.flathub.org/repo/\n")
+        forge = FakeForge()
+        forge_app = forge.app()
+        async def fh_search(request: web.Request) -> web.StreamResponse:
+            body = await request.json()
+            q = (body.get("query") or "").lower()
+            hits = []
+            if "mgba" in q or "test" in q:
+                hits.append({
+                    "app_id": "io.mgba.mGBA",
+                    "name": "mGBA",
+                    "summary": "Game Boy Advance emulator",
+                    "icon": "",
+                    "developer_name": "mGBA",
+                    "verification_verified": True,
+                    "installs_last_month": 5000,
+                    "categories": ["Game"],
+                    "arches": ["x86_64"],
+                })
+            return web.json_response({"hits": hits})
+        forge_app.router.add_post("/api/v2/search", fh_search)
+        mock_runner = web.AppRunner(forge_app)
+        await mock_runner.setup()
+        site = web.TCPSite(mock_runner, "127.0.0.1", 0)
+        await site.start()
+        mock_port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+        forge.base = f"http://127.0.0.1:{mock_port}"
+        forge.add("o/demo", "v1.0.0", {"Demo-v1-x86_64.AppImage": fake_elf(tail=b"v1")})
+        nv_file = tmp / "nvidia-ver"
+        nv_file.write_text("620.73.04\n", encoding="ascii")
+        fake_fp = FakeFlatpak(tmp)
+        fake_fp.state["system"]["apps"] = ["com.valvesoftware.Steam"]
+        fake_fp.state["system"]["runtimes"] = ["org.freedesktop.Platform"]
+        fake_fp.state["updates"]["user"] = ["com.microsoft.Edge"]
+        fake_fp.save()
+        srv.apps = AppManager(
+            fm, jobs, dl, tmp / "state",
+            resolver=ReleaseResolver(lambda _ip: False, github_api=forge.base),
+            home=home, proc_dir=str(tmp / "proc"), game_check=lambda: False,
+        )
+        srv.flatpaks = FlatpakManager(
+            fm, jobs, steam=games, cli=fake_fp.cli(), home=home,
+            nvidia_version_file=str(nv_file), api_base=f"{forge.base}/api/v2",
+        )
     runner = web.AppRunner(srv.build_app())
     await runner.setup()
     await web.TCPSite(runner, "127.0.0.1", PORT).start()
@@ -292,9 +348,10 @@ async def main() -> int:
             if check_dir:
                 await check_8a(js, shot, tab, home)
                 await check_9a(js, shot, tab, home, games, sgdb, uinput)
+                await check_9d(js, shot, tab, forge, fake_fp)
                 if console_errors:
                     raise RuntimeError(f"console errors: {console_errors}")
-                print("8a + 9a check: OK, no JS errors")
+                print("8a + 9a + 9d check: OK, no JS errors")
     finally:
         stop.set()
         anim.cancel()
@@ -302,6 +359,8 @@ async def main() -> int:
         chrome.wait(5)
         await srv.stop()
         await runner.cleanup()
+        if mock_runner is not None:
+            await mock_runner.cleanup()
         shutil.rmtree(tmp, ignore_errors=True)
     return 0
 
@@ -614,6 +673,141 @@ async def check_9a(js: Any, shot: Any, tab: Any, home: Path, games: Any, sgdb: D
            "'Also delete the game's Windows files' unticked")
     expect(await on_top("#fs-sheet-body"), "confirm sheet on top")
     await shot("9a-remove")
+    await close()
+
+
+
+
+async def check_9d(js: Any, shot: Any, tab: Any, forge: Any, fake_fp: Any) -> None:
+    """Phase 9d walk: AppImage/GitHub link wizard, Flathub search/install,
+    Library -> Apps (NVIDIA warning, updates, rollback, grants, uninstall preview),
+    and Files -> .flatpakref wizard."""
+    def expect(cond: bool, what: str) -> None:
+        if not cond:
+            raise AssertionError(what)
+        print(f"  ok: {what}")
+
+    async def until(expr: str, what: str, timeout: float = 12.0) -> None:
+        for _ in range(int(timeout / 0.2)):
+            if await js(expr):
+                return
+            await asyncio.sleep(0.2)
+        raise AssertionError(f"timed out: {what} ({await js('__t.sheetText ? __t.sheetText() : ""')!r})")
+
+    async def sheet_text() -> str:
+        return await js("__t.sheet() ? __t.sheetText().toLowerCase() : ''")
+
+    async def main_text() -> str:
+        return await js(
+            "(() => { const v = document.querySelector('#fs-sheet-body .wiz-view'); if (!v) return '';"
+            " const c = v.cloneNode(true); c.querySelectorAll('details').forEach((d) => d.remove()); return c.textContent; })()"
+        )
+
+    async def on_top(sel: str) -> bool:
+        return await js(
+            f"(() => {{ const t = document.querySelector('{sel}'); if (!t) return false; const r = t.getBoundingClientRect();"
+            " const e = document.elementFromPoint(r.left + r.width / 2, r.top + Math.min(10, r.height / 2));"
+            " return Boolean(e && (e === t || t.contains(e))); })()"
+        )
+
+    def words_ok(text: str) -> bool:
+        low = text.lower()
+        return "prefix" not in low and "proton" not in low and "compat" not in low and "ld_preload" not in low
+
+    async def close() -> None:
+        await js("document.getElementById('fs-sheet-close').click()")
+        await asyncio.sleep(0.3)
+
+    # 1. Step 0 shows all 4 cards and no forbidden jargon.
+    await tab("home", 0.3)
+    await js("document.getElementById('home-add').click()")
+    await asyncio.sleep(0.3)
+    expect(await js("document.querySelectorAll('#fs-sheet-body .opt-card').length") == 4, "step 0 has all 4 options")
+    expect(words_ok(await main_text()), "step 0: clean wording")
+
+    # 2. From a link (AppImage / GitHub): resolve -> dest visible -> install -> Add to Steam OFF by default.
+    await js("__t.click('#fs-sheet-body .opt-card', 'From a link')")
+    await until("__t.sheetText().toLowerCase().includes('check link')", "applink view")
+    await js("(() => { const i = document.querySelector('#fs-sheet-body input[type=url]'); i.value = 'https://github.com/o/demo'; })()")
+    await js("__t.click('#fs-sheet-body button', 'Check link')")
+    await until("__t.sheetText().toLowerCase().includes('demo-v1-x86_64.appimage')", "resolved asset listed")
+    txt = await sheet_text()
+    expect("saves to ~/appimages" in txt and "change folder" in txt, "applink shows default destination folder")
+    expect(words_ok(await main_text()), "applink: clean wording")
+    await shot("9d-applink")
+    await js("__t.click('#fs-sheet-body button', 'Install')")
+    await until("__t.sheetText().toLowerCase().includes('add to steam')", "appdone reached", 15)
+    expect(not await js("document.querySelector('#fs-sheet-body input[type=checkbox]').checked"), "AppImage: Add to Steam OFF by default")
+    expect(words_ok(await main_text()), "appdone: clean wording")
+    await js("__t.click('#fs-sheet-body button', 'Done')")
+    await until("!__t.sheet()", "appdone closes into Library -> Apps")
+    await until("document.getElementById('lib-apps').innerText.toLowerCase().includes('demo')", "Demo listed in Apps")
+
+    # 3. NVIDIA warning banner, AppImage update + rollback, and Remove sheet.
+    apps_txt = await js("document.getElementById('lib-apps').innerText.toLowerCase()")
+    expect("620.73.04" in apps_txt and "system apps (1)" in apps_txt, "Apps shows NVIDIA warning and System apps collapsible")
+    await shot("9d-apps")
+    forge.add("o/demo", "v1.1.0", {"Demo-v1.1-x86_64.AppImage": fake_elf(tail=b"v2")})
+    await js("__t.click('#lib-apps .apps-sec-head button', 'Check updates')")
+    await until("document.getElementById('lib-apps').innerText.toLowerCase().includes('v1.1.0')", "Apps shows available update")
+    await js("__t.click('#lib-apps .app-row', 'demo')")
+    await until("__t.sheetText().toLowerCase().includes('update to v1.1.0')", "App sheet shows Update")
+    await js("__t.click('#fs-sheet-body button', 'Update to v1.1.0')")
+    await until("document.getElementById('jobs-backdrop').hidden === false", "Jobs drawer opens for update")
+    await until("!document.getElementById('jobs-list').innerText.includes('Running')", "AppImage update finished", 15)
+    await js("document.getElementById('jobs-close').click()")
+    await until("document.getElementById('lib-apps').innerText.toLowerCase().includes('v1.1.0')", "Apps refreshed after update")
+    await js("__t.click('#lib-apps .app-row', 'demo')")
+    await until("__t.sheetText().toLowerCase().includes('roll back')", "App sheet offers Roll back")
+    await js("__t.click('#fs-sheet-body button', 'Roll back')")
+    await until("!__t.sheet()", "Rollback closed sheet")
+    await until("document.getElementById('lib-apps').innerText.toLowerCase().includes('v1.0.0')", "Apps shows v1.0.0 after rollback")
+
+    # 4. From Flathub: search -> install -> Add to Steam OFF by default -> Done.
+    await js("document.getElementById('home-add').click()")
+    await asyncio.sleep(0.3)
+    await js("__t.click('#fs-sheet-body .opt-card', 'From Flathub')")
+    await until("__t.sheetText().toLowerCase().includes('install from flathub')", "Flathub view")
+    await js("(() => { const i = document.querySelector('#fs-sheet-body input[type=search]'); i.value = 'mgba'; })()")
+    await js("__t.click('#fs-sheet-body button', 'Search')")
+    await until("__t.sheetText().toLowerCase().includes('mgba')", "Flathub hit rendered")
+    expect(words_ok(await main_text()), "Flathub: clean wording")
+    await shot("9d-flathub")
+    await js("__t.click('#fs-sheet-body .apps-list button', 'Install')")
+    await until("__t.sheetText().toLowerCase().includes('add to steam')", "flatpakdone reached", 15)
+    expect(not await js("document.querySelector('#fs-sheet-body input[type=checkbox]').checked"), "Flatpak: Add to Steam OFF by default")
+    expect(words_ok(await main_text()), "flatpakdone: clean wording")
+    await js("__t.click('#fs-sheet-body button', 'Done')")
+    await until("!__t.sheet()", "flatpakdone closes into Apps")
+    await until("document.getElementById('lib-apps').innerText.toLowerCase().includes('mgba')", "mGBA listed in user Flatpaks")
+
+    # 5. Flatpak sheet: Folder access grant/revoke + Uninstall dry-run preview.
+    await js("__t.click('#lib-apps .app-row', 'mgba')")
+    await until("__t.sheetText().toLowerCase().includes('folder access')", "Flatpak sheet opens")
+    await js("__t.click('#fs-sheet-body button', 'Grant folder access')")
+    await until("__t.sheetText().toLowerCase().includes('downloads')", "Grant folder picker loads")
+    await js("__t.click('#fs-sheet-body .dl-folder', 'Downloads')")
+    await asyncio.sleep(0.2)
+    await js("__t.click('#fs-sheet-body button', 'Grant access')")
+    await until("Boolean(document.querySelector('#fs-sheet-body .grant-row button'))", "Granted folder shown in overrides")
+    await js("__t.click('#fs-sheet-body .grant-row button', 'Revoke')")
+    await until("__t.sheetText().toLowerCase().includes('no extra folder grants')", "Revoke removed grant")
+    await js("__t.click('#fs-sheet-body button', 'Uninstall')")
+    await until("__t.sheetText().toLowerCase().includes('uninstall')", "Uninstall confirm opens")
+    expect(await on_top("#fs-sheet-body"), "Uninstall sheet on top")
+    await close()
+
+    # 6. Files ... on .flatpakref opens the Flatpak install wizard.
+    await tab("files", 0.4)
+    await js("document.querySelector('#fs-breadcrumbs button')?.click()")
+    await until("document.getElementById('fs-list').innerText.includes('Downloads')", "Files back at Home")
+    await js("__t.click('#fs-list .fs-row-main', 'Downloads')")
+    await until("document.getElementById('fs-list').innerText.includes('org.test.Local.flatpakref')", ".flatpakref visible")
+    await js("__t.rowMore('org.test.Local.flatpakref')")
+    await asyncio.sleep(0.3)
+    await js("__t.click('#fs-sheet-body button', 'Install Flatpak')")
+    await until("__t.sheetText().toLowerCase().includes('install flatpak file')", "Files -> Install Flatpak wizard")
+    expect(await on_top("#fs-sheet-body"), "Flatpak local wizard on top")
     await close()
 
 

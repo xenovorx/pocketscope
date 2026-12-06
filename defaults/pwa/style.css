@@ -1283,3 +1283,86 @@ button:disabled { opacity: 0.55; cursor: not-allowed; transform: none; }
 .wiz-done-cover { display: flex; justify-content: center; }
 .wiz-abort { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
 .wiz-pill { background: rgba(108, 99, 255, 0.32); color: var(--text); }
+
+
+/* Phase 9d: Library Apps, AppImage/Flathub wizard, folder grants */
+.fs-ico.pkg { background: rgba(68, 226, 205, 0.14); color: var(--secondary); }
+.lib-apps { display: flex; flex-direction: column; gap: 14px; }
+.apps-sec { display: flex; flex-direction: column; gap: 8px; }
+.apps-sec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.apps-sec-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.apps-list { display: flex; flex-direction: column; gap: 8px; }
+.app-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.app-row:active { transform: scale(0.99); }
+.app-row-muted { opacity: 0.84; }
+.app-row-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.app-row-title { font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+.app-row-sub { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.app-badges { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.app-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: rgba(108, 99, 255, 0.24);
+  color: var(--text);
+}
+.app-pill-update { background: rgba(68, 226, 205, 0.2); color: var(--secondary); }
+.app-pill-run { background: rgba(74, 222, 128, 0.18); color: #86efac; }
+.app-pill-muted { background: var(--surface); color: var(--muted); border: 1px solid var(--border); }
+.apps-warn {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  background: rgba(251, 191, 36, 0.1);
+  font-size: 13px;
+  line-height: 1.4;
+}
+.apps-sys summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 4px 0;
+}
+.apps-sys .apps-list { margin-top: 8px; }
+.fp-hit-icon { width: 32px; height: 32px; border-radius: 8px; object-fit: contain; flex-shrink: 0; background: var(--surface); }
+.grant-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 12px;
+}
+.grant-path { min-width: 0; overflow-wrap: anywhere; font-family: var(--font-mono); }
+.wiz-assets { display: flex; flex-direction: column; gap: 6px; }
+.wiz-dest-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}

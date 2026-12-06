@@ -181,13 +181,19 @@
       '<rect x="3" y="3" width="8" height="8" rx="1"/><rect x="13" y="3" width="8" height="8" rx="1"/>' +
       '<rect x="3" y="13" width="8" height="8" rx="1"/><rect x="13" y="13" width="8" height="8" rx="1"/>',
     lin: '<polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>',
+    pkg:
+      '<path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/>' +
+      '<polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/>',
   };
-  const ICON_LABEL = { dir: "Folder", file: "File", arc: "Archive", tor: "Torrent", win: "Windows program", lin: "Linux program" };
+  const ICON_LABEL = {
+    dir: "Folder", file: "File", arc: "Archive", tor: "Torrent", win: "Windows program", lin: "Linux program", pkg: "Flatpak package",
+  };
 
   function entryKind(entry) {
     if (entry.is_dir) return "dir";
     if (entry.is_archive) return "arc";
     if (entry.is_torrent) return "tor";
+    if (FLATPAK_EXT_RE.test(entry.name)) return "pkg";
     if (/\.(exe|msi|bat)$/i.test(entry.name)) return "win";
     if (/\.(appimage|sh|x86_64|x86)$/i.test(entry.name)) return "lin";
     return "file";
@@ -322,8 +328,22 @@
         body.append(exFolderBtn, exHereBtn);
       }
 
+      if (!entry.is_dir && FLATPAK_EXT_RE.test(entry.name)) {
+        body.appendChild(
+          button("Install Flatpak…", "btn-secondary", () =>
+            openWizardFlatpak({ root: fsState.root, path: rel, name: entry.name })
+          )
+        );
+      }
       if (entry.is_dir || GAME_EXT_RE.test(entry.name)) {
         body.appendChild(button("Add to Steam…", "btn-secondary", () => openWizardAt({ root: fsState.root, path: rel })));
+      }
+      if (!entry.is_dir && APPIMAGE_EXT_RE.test(entry.name)) {
+        body.appendChild(
+          button("Adopt into Apps…", "btn-secondary", () =>
+            openAdoptSheet({ root: fsState.root, path: rel, name: entry.name })
+          )
+        );
       }
       if (entry.protected) {
         body.appendChild(note("🔒 PocketScope protects this folder: Steam or Decky need it, so it can't be renamed or deleted here."));
@@ -544,6 +564,16 @@
     if (job.status === "done" && fsState.loaded && job.root === fsState.root) {
       void loadDir(fsState.root, fsState.path);
     }
+    if (
+      job.status === "done" &&
+      ["app_install", "app_update", "flatpak_install", "flatpak_update", "flatpak_uninstall"].includes(job.kind)
+    ) {
+      appsState.loadedAt = 0;
+      if (libState.tab === "apps") void loadApps(true);
+    }
+    if (job.status === "done" && job.kind === "flatpak_uninstall" && (job.meta || {}).data_trash_id) {
+      showUndoToast("App data moved to the Trash", job.meta.data_trash_id);
+    }
     if (job.status === "error" && jobsState.watched.has(job.id)) {
       showFsError(`${job.title}: ${job.error || "failed"}`);
     }
@@ -735,6 +765,26 @@
     if (addable) {
       actions.appendChild(jobButton("Add to Steam…", "btn-primary", () => openWizardAt(addable)));
     }
+    const flatpakFile = flatpakFromJob(job);
+    if (flatpakFile) {
+      actions.appendChild(jobButton("Install Flatpak…", "btn-primary", () => openWizardFlatpak(flatpakFile)));
+    }
+    if (job.status === "done" && (job.kind === "app_install" || job.kind === "flatpak_install")) {
+      actions.appendChild(
+        jobButton("Open in Apps", "btn-secondary", () => {
+          closeJobs();
+          selectTab("home");
+          setLibraryTab("apps", true);
+        })
+      );
+      if (job.kind === "app_install" && meta.root && meta.path) {
+        actions.appendChild(
+          jobButton("Add to Steam…", "btn-primary", () =>
+            openWizardAt({ root: meta.root, path: meta.path }, { appId: meta.app_id || "", moveAppimage: false })
+          )
+        );
+      }
+    }
     if (job.root) {
       actions.appendChild(
         jobButton("Open folder", "btn-secondary", () => {
@@ -790,6 +840,15 @@
       return m.added_dir || GAME_EXT_RE.test(m.added) ? { root: job.root, path: m.added } : null;
     }
     if (job.kind === "extract" && m.mode === "folder" && job.target) return { root: job.root, path: job.target };
+    return null;
+  }
+
+  function flatpakFromJob(job) {
+    if (job.status !== "done" || !job.root) return null;
+    const m = job.meta || {};
+    if ((job.kind === "download" || job.kind === "torrent") && m.added && FLATPAK_EXT_RE.test(m.added)) {
+      return { root: job.root, path: m.added, name: m.added.split("/").pop() };
+    }
     return null;
   }
 
@@ -1406,6 +1465,8 @@
   // ---------------------------------------------------------------------
   const JSON_HDR = { "Content-Type": "application/json" };
   const GAME_EXT_RE = /\.(exe|appimage|sh|x86_64|x86)$/i;
+  const FLATPAK_EXT_RE = /\.(flatpak|flatpakref)$/i;
+  const APPIMAGE_EXT_RE = /\.appimage$/i;
   const EXE_RE = /\.exe$/i;
   const steamState = { status: null, tools: null };
   const ART_KINDS = [
@@ -1711,6 +1772,20 @@
         aborting: false,
         lastJobKey: "",
         liveEl: null,
+        // Phase 9d: AppImages / ports + Flatpaks
+        appUrl: "",
+        appResolved: null,
+        appAsset: "",
+        appName: "",
+        appDest: null,
+        appId: "",
+        appMeta: null,
+        fpQuery: "",
+        fpResults: null,
+        fpAppId: "",
+        fpName: "",
+        fpLocal: null,
+        addToSteam: false,
       },
       patch || {}
     );
@@ -1722,8 +1797,17 @@
     renderWizard();
   }
 
-  function openWizardAt(source) {
-    wizReset({ step: "found", source: { root: source.root, path: source.path } });
+  function openWizardAt(source, extra) {
+    wizReset(Object.assign({ step: "found", source: { root: source.root, path: source.path } }, extra || {}));
+    renderWizard();
+  }
+
+  function openWizardFlatpak(loc) {
+    wizReset({
+      step: "flatpaklocal",
+      fpLocal: { root: loc.root, path: loc.path, name: loc.name || loc.path.split("/").pop() },
+      fpName: (loc.name || loc.path.split("/").pop()).replace(FLATPAK_EXT_RE, ""),
+    });
     renderWizard();
   }
 
@@ -1754,21 +1838,31 @@
   }
 
   function wizBack() {
-    if (wiz.step === "pick") return "start";
-    if (wiz.step === "found") return "pick";
-    if (wiz.step === "name") return wiz.mode === "installer" ? "gamefile" : "found";
+    if (["pick", "applink", "flathub"].includes(wiz.step)) return "start";
+    if (wiz.step === "found") return wiz.appMeta ? null : "pick";
+    if (wiz.step === "name") return wiz.mode === "installer" ? "gamefile" : wiz.appMeta ? "appdone" : "found";
     return null;
   }
 
   function wizStepLabel() {
     const path = WIZ_STEPS[wiz.mode];
     if (wiz.step === "found" && !wiz.scan) return "Step 1";
+    if (["applink", "appinstall", "appdone"].includes(wiz.step)) return "App";
+    if (["flathub", "flatpaklocal", "flatpakinstall", "flatpakdone"].includes(wiz.step)) return "Flatpak";
     if (!path || !path[wiz.step]) return "";
     return `Step ${path[wiz.step]} of ${path.total}`;
   }
 
   function wizTitle() {
-    return wiz.name && wiz.step !== "start" && wiz.step !== "pick" ? `Add ${wiz.name}` : "Add a game";
+    if (wiz.step === "start") return "Add a game or app";
+    if (["applink", "appinstall", "appdone"].includes(wiz.step)) {
+      return wiz.appName ? `Add ${wiz.appName}` : "Add from link";
+    }
+    if (wiz.step === "flathub") return "Add from Flathub";
+    if (["flatpaklocal", "flatpakinstall", "flatpakdone"].includes(wiz.step)) {
+      return wiz.fpName ? `Install ${wiz.fpName}` : "Install Flatpak";
+    }
+    return wiz.name && wiz.step !== "pick" ? `Add ${wiz.name}` : "Add a game";
   }
 
   function renderWizard() {
@@ -1795,6 +1889,13 @@
           gamefile: wizGameFile,
           name: wizName,
           done: wizDone,
+          applink: wizAppLink,
+          appinstall: wizAppInstall,
+          appdone: wizAppDone,
+          flathub: wizFlathub,
+          flatpaklocal: wizFlatpakLocal,
+          flatpakinstall: wizFlatpakInstall,
+          flatpakdone: wizFlatpakDone,
         };
         steps[wiz.step](view, alive, () => {
           counter.textContent = wizStepLabel();
@@ -1817,11 +1918,13 @@
     return b;
   }
 
-  // Step 0: what to add (9d adds AppImage links and Flathub here).
+  // Step 0: what to add.
   function wizStart(view) {
     view.append(
       wizQuestion("What do you want to add?"),
       optionCard("A game I downloaded", "Pick its folder, or its installer (a setup file)", "dir", () => wizGo("pick")),
+      optionCard("From a link (AppImage / GitHub)", "Install an AppImage or Linux port from GitHub, GitLab, Codeberg, or a direct link", "lin", () => wizGo("applink")),
+      optionCard("From Flathub", "Search and install Linux apps for this user", "pkg", () => wizGo("flathub")),
       optionCard("Download a game first", "From a link or a torrent. When it's done, its job card offers Add to Steam…", "tor", () => {
         closeSheet();
         void openDownloadFromHome();
@@ -2014,12 +2117,17 @@
           })
         );
       } else {
+        const srcFolder = wiz.source
+          ? `Folder: ${rootLabel(wiz.source.root)}${parentPath(wiz.source.path) ? ` / ${parentPath(wiz.source.path)}` : ""}`
+          : "";
         card.append(
           el("div", "card-kicker", "Ready to play"),
           el("div", "wiz-file", c.name),
           note(sizeAndFolder(c)),
+          ...(srcFolder ? [note(srcFolder)] : []),
           el("p", "card-meta", win ? "Windows game (runs with Proton)" : "Linux game"),
-          button("Next", "btn-primary", () => wizGo("name"))
+          button("Next", "btn-primary", () => wizGo("name")),
+          ...(wiz.appMeta ? [button("Keep in Apps only (skip Steam)", "btn-ghost", () => wizGo("appdone"))] : [])
         );
         if (win) {
           card.appendChild(
@@ -2232,16 +2340,52 @@
     view.append(msg, abortBox(msg));
   }
 
-  // Called on every jobs render: follow the wizard's installer job.
+  // Called on every jobs render: follow the wizard's active job.
   function wizJobTick() {
     if (!wiz.jobId || (!wiz.open && !wiz.away)) return;
     const job = wizJob();
     if (!job) return;
     const m = job.meta || {};
-    const key = `${job.status}|${m.stage}|${job.detail || ""}`;
+    const key = `${job.status}|${m.stage || ""}|${job.percent || 0}|${job.detail || ""}`;
     if (key === wiz.lastJobKey) return;
     const first = !wiz.lastJobKey;
     wiz.lastJobKey = key;
+    if (wiz.step === "appinstall") {
+      if (job.status === "done") {
+        wiz.appMeta = m;
+        wiz.appId = m.app_id || wiz.appId || "";
+        wiz.jobId = "";
+        appsState.loadedAt = 0;
+        if (m.kind === "port" && m.root && m.path) {
+          wiz.source = { root: m.root, path: m.path };
+          wiz.scan = null;
+          wiz.mode = "";
+          wiz.modeTouched = false;
+          wiz.moveAppimage = false;
+          wizGo("found");
+        } else {
+          wizGo("appdone");
+        }
+      } else if (!ACTIVE.has(job.status)) {
+        if (!first) wizGo("appinstall");
+      } else if (wiz.liveEl) {
+        wiz.liveEl(job);
+      }
+      return;
+    }
+    if (wiz.step === "flatpakinstall") {
+      if (job.status === "done") {
+        wiz.fpAppId = m.app_id || (m.installed && m.installed[0]) || wiz.fpAppId || "";
+        wiz.jobId = "";
+        appsState.loadedAt = 0;
+        wizGo("flatpakdone");
+      } else if (!ACTIVE.has(job.status)) {
+        if (!first) wizGo("flatpakinstall");
+      } else if (wiz.liveEl) {
+        wiz.liveEl(job);
+      }
+      return;
+    }
     if (wiz.step !== "installing" || wiz.aborting) return;
     const pickNow = m.stage === "pick_exe" && !ACTIVE.has(job.status);
     if (wiz.away) {
@@ -2535,6 +2679,14 @@
             clear_ld_preload: !win && wiz.ldPreload,
           });
           sc = data.shortcut || {};
+          if (wiz.appId && sc.appid) {
+            try {
+              await postJson(`/api/apps/${encodeURIComponent(wiz.appId)}/steam-appid`, { appid: sc.appid });
+              appsState.loadedAt = 0;
+            } catch {
+              // Best effort: the Steam shortcut is already created.
+            }
+          }
         }
       } catch (e) {
         go.disabled = false;
@@ -2589,6 +2741,583 @@
       msg
     );
     view.firstChild.appendChild(coverBox(d.appid, d.name, d.covered, Date.now(), "lib-cover-big"));
+  }
+
+  // AppImage / GitHub link wizard steps (9d)
+  function wizAppLink(view, alive, relabel) {
+    const urlInput = textInput("https://github.com/owner/repo", "url");
+    urlInput.inputMode = "url";
+    urlInput.value = wiz.appUrl || "";
+    const urlRow = el("div", "dl-row");
+    urlRow.appendChild(urlInput);
+    if (canPaste) {
+      urlRow.appendChild(
+        button("Paste", "btn-secondary", async () => {
+          try {
+            urlInput.value = (await navigator.clipboard.readText()).trim();
+          } catch {}
+        })
+      );
+    }
+    const checkBtn = button("Check link", "btn-primary");
+    const msg = note("");
+    const resultBox = el("div", "dl-box");
+    view.append(wizQuestion("Install from a link"), labelled("Release or file link", urlRow), checkBtn, msg, resultBox);
+
+    function renderResolved() {
+      resultBox.replaceChildren();
+      const r = wiz.appResolved;
+      if (!r) return;
+      const assets = r.assets || [];
+      if (!assets.length) {
+        resultBox.appendChild(note("No Linux x86-64 files were found in this release.", true));
+        return;
+      }
+      const installable = assets.filter((a) => a.installable);
+      if (!wiz.appAsset || !assets.some((a) => a.name === wiz.appAsset)) {
+        wiz.appAsset = r.recommended || (installable[0] && installable[0].name) || assets[0].name;
+      }
+      const selectedAsset = () => assets.find((a) => a.name === wiz.appAsset) || assets[0];
+      const defName =
+        (r.source && r.source.repo ? r.source.repo.split("/").pop() : "") ||
+        selectedAsset().name.replace(/\.(appimage|zip|tar\..*)$/i, "");
+      if (!wiz.appName) wiz.appName = defName;
+      relabel();
+
+      const card = el("div", "card wiz-card");
+      const relInfo = r.release ? `${r.release.name || r.release.tag || "Release"}${r.release.tag ? ` (${r.release.tag})` : ""}` : "Direct link";
+      card.appendChild(el("div", "card-kicker", relInfo));
+      if (r.skipped) card.appendChild(note(`${r.skipped} non-Linux file(s) hidden.`));
+
+      const assetWrap = el("div", "wiz-assets");
+      for (const a of assets) {
+        const lab = el("label", "st-cand");
+        const radio = el("input");
+        radio.type = "radio";
+        radio.name = "ps-app-asset";
+        radio.value = a.name;
+        radio.checked = a.name === wiz.appAsset;
+        radio.disabled = !a.installable;
+        radio.addEventListener("change", () => {
+          wiz.appAsset = a.name;
+          renderDestLabel();
+        });
+        const info = el("span", "st-cand-text");
+        const subParts = [a.kind === "appimage" ? "AppImage" : a.kind === "flatpak" ? "Flatpak (use Flathub)" : "Archive"];
+        if (a.size) subParts.push(formatBytes(a.size));
+        info.append(el("span", "st-cand-name", a.name), el("span", "fs-meta", subParts.join(" · ")));
+        lab.append(radio, info);
+        assetWrap.appendChild(lab);
+      }
+
+      const nameIn = textInput("App name");
+      nameIn.value = wiz.appName;
+      nameIn.addEventListener("input", () => {
+        wiz.appName = nameIn.value;
+        relabel();
+      });
+
+      const destLabel = el("span", "dl-dest-text");
+      const destChange = button("Change folder", "btn-ghost");
+      const destRow = el("div", "wiz-dest-box");
+      destRow.append(destLabel, destChange);
+      const pickerHolder = el("div", "dl-box");
+      pickerHolder.hidden = true;
+      let picker = null;
+
+      function defaultFolderText() {
+        const a = selectedAsset();
+        return a.kind === "appimage" ? "~/AppImages (default)" : "~/Games/Ports (default)";
+      }
+
+      function renderDestLabel() {
+        if (wiz.appDest && wiz.appDest.root) {
+          destLabel.textContent = `${rootLabel(wiz.appDest.root)}${wiz.appDest.path ? ` / ${wiz.appDest.path}` : ""}`;
+        } else {
+          destLabel.textContent = `Saves to ${defaultFolderText()}`;
+        }
+      }
+      renderDestLabel();
+
+      destChange.addEventListener("click", async () => {
+        if (!pickerHolder.hidden) {
+          pickerHolder.hidden = true;
+          destChange.textContent = "Change folder";
+          return;
+        }
+        await ensureRoots();
+        if (!wiz.appDest) {
+          wiz.appDest = { root: (fsState.roots[0] || {}).id || "", path: "" };
+        }
+        picker = folderPicker(wiz.appDest, () => renderDestLabel());
+        pickerHolder.replaceChildren(picker.el, button("Use default folder", "btn-ghost", () => {
+          wiz.appDest = null;
+          pickerHolder.hidden = true;
+          destChange.textContent = "Change folder";
+          renderDestLabel();
+        }));
+        pickerHolder.hidden = false;
+        destChange.textContent = "Done";
+        void picker.show();
+      });
+
+      const installBtn = button("Install", "btn-primary", async () => {
+        const cur = selectedAsset();
+        if (!cur.installable) return setNote(msg, "Pick an AppImage or Linux archive.", true);
+        installBtn.disabled = true;
+        setNote(msg, "Starting install…");
+        try {
+          const payload = { url: wiz.appUrl, asset: cur.name, name: wiz.appName.trim() };
+          if (wiz.appDest && wiz.appDest.root) {
+            payload.root = wiz.appDest.root;
+            payload.path = wiz.appDest.path || "";
+          }
+          const data = await postJson("/api/apps/install", payload);
+          if (data.job) upsertJob(data.job);
+          wiz.jobId = data.job.id;
+          wiz.lastJobKey = "";
+          if (alive()) wizGo("appinstall");
+        } catch (e) {
+          installBtn.disabled = false;
+          setNote(msg, e.message, true);
+        }
+      });
+      installBtn.disabled = !installable.length;
+
+      card.append(assetWrap, labelled("Name", nameIn), labelled("Destination folder", destRow), pickerHolder, installBtn);
+      resultBox.appendChild(card);
+    }
+
+    async function doResolve() {
+      const u = urlInput.value.trim();
+      if (!u) return setNote(msg, "Paste a link first.", true);
+      wiz.appUrl = u;
+      wiz.appAsset = "";
+      wiz.appName = "";
+      checkBtn.disabled = true;
+      setNote(msg, "Checking link…");
+      try {
+        wiz.appResolved = await postJson("/api/apps/resolve", { url: u });
+        if (!alive()) return;
+        setNote(msg, "");
+        renderResolved();
+      } catch (e) {
+        if (!alive()) return;
+        wiz.appResolved = null;
+        resultBox.replaceChildren();
+        setNote(msg, e.message, true);
+      } finally {
+        if (alive()) checkBtn.disabled = false;
+      }
+    }
+
+    checkBtn.addEventListener("click", () => void doResolve());
+    urlInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") void doResolve();
+    });
+    if (wiz.appResolved) renderResolved();
+  }
+
+  function makeJobMonitor(job, onUpdate) {
+    const track = el("div", "progress-track");
+    const fill = el("div", "progress-fill");
+    track.appendChild(fill);
+    const metaEl = el("div", "fs-meta");
+    function update(j) {
+      const indet = Boolean((j.meta || {}).indeterminate) || !j.bytes_total;
+      track.classList.toggle("indeterminate", indet && ACTIVE.has(j.status));
+      fill.style.width = indet ? "40%" : `${Math.max(0, Math.min(100, j.percent || 0))}%`;
+      metaEl.textContent = jobMetaText(j) || "Starting…";
+      if (onUpdate) onUpdate(j);
+    }
+    if (job) update(job);
+    else metaEl.textContent = "Starting…";
+    return { track, metaEl, update };
+  }
+
+  function wizAppInstall(view) {
+    const job = wizJob();
+    const active = !job || ACTIVE.has(job.status);
+    const msg = note("");
+    const mon = makeJobMonitor(job);
+    wiz.liveEl = mon.update;
+    view.append(wizQuestion(active ? "Installing app…" : "Install stopped"));
+    if (active) {
+      view.append(
+        mon.track,
+        mon.metaEl,
+        button("Cancel", "btn-secondary", async (ev) => {
+          ev.currentTarget.disabled = true;
+          try {
+            const data = await apiJson(`/api/jobs/${encodeURIComponent(wiz.jobId)}/cancel`, { method: "POST" });
+            if (data.job) upsertJob(data.job);
+            setNote(msg, "Cancelling…");
+          } catch (e) {
+            setNote(msg, e.message, true);
+          }
+        })
+      );
+    } else {
+      view.append(
+        note((job && job.error) || "The install did not finish.", true),
+        button("Try again", "btn-primary", () => wizGo("applink")),
+        button("Close", "btn-ghost", closeSheet)
+      );
+    }
+    view.appendChild(msg);
+  }
+
+  function wizAppDone(view) {
+    const m = wiz.appMeta || {};
+    const where = m.root ? `${rootLabel(m.root)}${m.path ? ` / ${m.path}` : ""}` : "";
+    const msg = note("");
+    const addBox = checkRow("Add to Steam", Boolean(wiz.addToSteam));
+    const adv = el("details", "st-advanced");
+    adv.appendChild(el("summary", "", "Advanced"));
+    const ld = checkRow('Launch with LD_PRELOAD="" (fixes some native games on NVIDIA; the Steam overlay then stays off)', wiz.ldPreload);
+    ld.box.addEventListener("change", () => (wiz.ldPreload = ld.box.checked));
+    adv.appendChild(ld.lab);
+    adv.hidden = !addBox.box.checked;
+
+    const primary = button(addBox.box.checked ? "Next: Name & cover" : "Done", "btn-primary");
+    addBox.box.addEventListener("change", () => {
+      wiz.addToSteam = addBox.box.checked;
+      adv.hidden = !addBox.box.checked;
+      primary.textContent = addBox.box.checked ? "Next: Name & cover" : "Done";
+    });
+
+    primary.addEventListener("click", async () => {
+      if (!addBox.box.checked) {
+        closeSheet();
+        selectTab("home");
+        setLibraryTab("apps", true);
+        return;
+      }
+      if (!m.root || !m.path) return setNote(msg, "This app is outside the Files folders.", true);
+      primary.disabled = true;
+      setNote(msg, "Checking Steam…");
+      try {
+        const [scan, st] = await Promise.all([
+          postJson("/api/steam/scan", { root: m.root, path: m.path }),
+          steamStatus(true),
+        ]);
+        if (!st.available) {
+          primary.disabled = false;
+          return setNote(msg, "Steam isn't running on the PC. Start it (Game Mode) and try again.", true);
+        }
+        wiz.source = { root: m.root, path: m.path };
+        wiz.scan = scan;
+        wiz.sel = 0;
+        wiz.mode = "ready";
+        wiz.modeTouched = true;
+        wiz.moveAppimage = false;
+        wiz.name = wiz.appName || scan.name || "";
+        wizGo("name");
+      } catch (e) {
+        primary.disabled = false;
+        setNote(msg, e.message, true);
+      }
+    });
+
+    view.append(
+      wizQuestion(wiz.appName || "App installed"),
+      ...(where ? [el("p", "card-meta", `Saved at ${where}`)] : []),
+      addBox.lab,
+      adv,
+      primary,
+      button("Add another", "btn-secondary", openWizard),
+      msg
+    );
+  }
+
+  // Flathub / Flatpak wizard steps (9d)
+  function wizFlathub(view, alive) {
+    const qIn = textInput("Search Flathub or paste a Flathub link", "search");
+    qIn.value = wiz.fpQuery || "";
+    const searchBtn = button("Search", "btn-primary");
+    const statusBox = el("div", "dl-box");
+    const resultsBox = el("div", "apps-list");
+    const msg = note("Checking Flathub…");
+    view.append(wizQuestion("Install from Flathub"), statusBox, qIn, searchBtn, msg, resultsBox);
+
+    let fpState = null;
+
+    async function loadFpStatus() {
+      try {
+        fpState = await apiJson("/api/flatpak/status");
+        if (!alive()) return;
+        statusBox.replaceChildren();
+        if (!fpState.available) {
+          setNote(msg, fpState.error || "Flatpak is not installed on this PC.", true);
+          searchBtn.disabled = true;
+          return;
+        }
+        searchBtn.disabled = false;
+        if (!fpState.flathub_user) {
+          const warn = el("div", "apps-warn");
+          const enableBtn = button("Enable Flathub", "btn-primary", async () => {
+            enableBtn.disabled = true;
+            try {
+              await postJson("/api/flatpak/remotes/enable-flathub", {});
+              await loadFpStatus();
+            } catch (e) {
+              enableBtn.disabled = false;
+              setNote(msg, e.message, true);
+            }
+          });
+          warn.append(el("div", "", "Flathub isn't enabled for your user yet."), enableBtn);
+          statusBox.appendChild(warn);
+        }
+        if (msg.textContent === "Checking Flathub…") setNote(msg, "");
+      } catch (e) {
+        if (alive()) setNote(msg, e.message, true);
+      }
+    }
+
+    async function installHit(appId, name, btn) {
+      btn.disabled = true;
+      setNote(msg, `Starting install for ${name || appId}…`);
+      try {
+        const data = await postJson("/api/flatpak/install", { app_id: appId });
+        if (data.job) upsertJob(data.job);
+        wiz.fpAppId = appId;
+        wiz.fpName = name || appId;
+        wiz.jobId = data.job.id;
+        wiz.lastJobKey = "";
+        if (alive()) wizGo("flatpakinstall");
+      } catch (e) {
+        btn.disabled = false;
+        if (e.data && e.data.need_flathub) {
+          await loadFpStatus();
+        }
+        setNote(msg, e.message, true);
+      }
+    }
+
+    function renderHits(data) {
+      resultsBox.replaceChildren();
+      const hits = data.app ? [data.app] : data.hits || [];
+      if (!hits.length) {
+        resultsBox.appendChild(note("No matching apps found on Flathub."));
+        return;
+      }
+      for (const h of hits) {
+        const card = el("div", "app-row");
+        if (h.icon) {
+          const img = el("img", "fp-hit-icon");
+          img.src = h.icon;
+          img.alt = "";
+          card.appendChild(img);
+        }
+        const main = el("div", "app-row-main");
+        main.append(
+          el("div", "app-row-title", h.name || h.app_id),
+          el("div", "app-row-sub", [h.developer, h.summary].filter(Boolean).join(" · ") || h.app_id)
+        );
+        card.appendChild(main);
+        if (h.installed) {
+          const pill = el("span", "app-pill app-pill-muted", h.installed === "system" ? "System" : "Installed");
+          card.appendChild(pill);
+        } else {
+          const btn = button("Install", "btn-primary", () => void installHit(h.app_id, h.name, btn));
+          card.appendChild(btn);
+        }
+        resultsBox.appendChild(card);
+      }
+    }
+
+    async function doSearch() {
+      const q = qIn.value.trim();
+      if (!q) return setNote(msg, "Type an app name or paste a Flathub link.", true);
+      wiz.fpQuery = q;
+      searchBtn.disabled = true;
+      setNote(msg, "Searching Flathub…");
+      try {
+        wiz.fpResults = await postJson("/api/flatpak/search", { query: q });
+        if (!alive()) return;
+        setNote(msg, "");
+        renderHits(wiz.fpResults);
+      } catch (e) {
+        if (alive()) setNote(msg, e.message, true);
+      } finally {
+        if (alive()) searchBtn.disabled = false;
+      }
+    }
+
+    searchBtn.addEventListener("click", () => void doSearch());
+    qIn.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") void doSearch();
+    });
+    if (wiz.fpResults) renderHits(wiz.fpResults);
+    void loadFpStatus();
+  }
+
+  function wizFlatpakLocal(view, alive) {
+    const loc = wiz.fpLocal || {};
+    const where = loc.root ? `${rootLabel(loc.root)}${loc.path ? ` / ${loc.path}` : ""}` : loc.path || "";
+    const msg = note("");
+    const go = button("Install Flatpak", "btn-primary", async () => {
+      go.disabled = true;
+      setNote(msg, "Starting Flatpak install…");
+      try {
+        const data = await postJson("/api/flatpak/install", { root: loc.root, path: loc.path });
+        if (data.job) upsertJob(data.job);
+        wiz.jobId = data.job.id;
+        wiz.lastJobKey = "";
+        if (alive()) wizGo("flatpakinstall");
+      } catch (e) {
+        go.disabled = false;
+        setNote(msg, e.message, true);
+      }
+    });
+    view.append(
+      wizQuestion("Install Flatpak file"),
+      el("div", "card wiz-card", ""),
+      go,
+      msg
+    );
+    view.children[1].append(
+      el("div", "wiz-file", loc.name || "Flatpak"),
+      el("p", "card-meta", where),
+      el("p", "card-meta", "Installs for your user only.")
+    );
+  }
+
+  function wizFlatpakInstall(view) {
+    const job = wizJob();
+    const active = !job || ACTIVE.has(job.status);
+    const msg = note("");
+    const mon = makeJobMonitor(job);
+    wiz.liveEl = mon.update;
+    view.append(wizQuestion(active ? "Installing Flatpak…" : "Flatpak install stopped"));
+    if (active) {
+      view.append(
+        mon.track,
+        mon.metaEl,
+        button("Cancel", "btn-secondary", async (ev) => {
+          ev.currentTarget.disabled = true;
+          try {
+            const data = await apiJson(`/api/jobs/${encodeURIComponent(wiz.jobId)}/cancel`, { method: "POST" });
+            if (data.job) upsertJob(data.job);
+            setNote(msg, "Cancelling…");
+          } catch (e) {
+            setNote(msg, e.message, true);
+          }
+        })
+      );
+    } else {
+      view.append(
+        note((job && job.error) || "The Flatpak install did not finish.", true),
+        button("Back to search", "btn-primary", () => wizGo("flathub")),
+        button("Close", "btn-ghost", closeSheet)
+      );
+    }
+    view.appendChild(msg);
+  }
+
+  function wizFlatpakDone(view, alive) {
+    const appId = wiz.fpAppId || "";
+    const msg = note("");
+    const addBox = checkRow("Add to Steam", Boolean(wiz.addToSteam));
+    const nameIn = textInput("Shortcut name (optional)");
+    nameIn.value = wiz.fpName || "";
+    const nameWrap = labelled("Name in Steam", nameIn);
+    nameWrap.hidden = !addBox.box.checked;
+
+    const adv = el("details", "st-advanced");
+    adv.appendChild(el("summary", "", "Advanced"));
+    const ld = checkRow('Launch with LD_PRELOAD="" (fixes some native games on NVIDIA; the Steam overlay then stays off)', wiz.ldPreload);
+    ld.box.addEventListener("change", () => (wiz.ldPreload = ld.box.checked));
+    adv.appendChild(ld.lab);
+    adv.hidden = !addBox.box.checked;
+
+    const primary = button(addBox.box.checked ? "Add to Steam" : "Done", "btn-primary");
+    addBox.box.addEventListener("change", () => {
+      wiz.addToSteam = addBox.box.checked;
+      nameWrap.hidden = !addBox.box.checked;
+      adv.hidden = !addBox.box.checked;
+      primary.textContent = addBox.box.checked ? "Add to Steam" : "Done";
+    });
+
+    primary.addEventListener("click", async () => {
+      if (!addBox.box.checked) {
+        closeSheet();
+        selectTab("home");
+        setLibraryTab("apps", true);
+        return;
+      }
+      if (!appId) return setNote(msg, "Missing Flatpak app id for Steam shortcut.", true);
+      primary.disabled = true;
+      setNote(msg, "Adding shortcut to Steam…");
+      try {
+        const res = await postJson("/api/flatpak/shortcut", {
+          app_id: appId,
+          name: nameIn.value.trim(),
+          clear_ld_preload: wiz.ldPreload,
+        });
+        const sc = res.shortcut || {};
+        void loadLibrary(true);
+        wiz.done = { appid: sc.appid, name: sc.name || wiz.fpName || appId, covered: false, artNote: "" };
+        if (alive()) wizGo("done");
+      } catch (e) {
+        primary.disabled = false;
+        setNote(msg, e.status === 503 ? steamDownText(e) : e.message, true);
+      }
+    });
+
+    view.append(
+      wizQuestion(wiz.fpName || appId || "Flatpak installed"),
+      ...(appId ? [el("p", "card-meta", appId)] : []),
+      addBox.lab,
+      nameWrap,
+      adv,
+      primary,
+      button("Add another", "btn-secondary", openWizard),
+      msg
+    );
+  }
+
+  function openAdoptSheet(loc) {
+    openSheet(`Adopt ${loc.name}`, (body) => {
+      const alive = sheetGuard();
+      const nameIn = textInput("App name (optional)");
+      const urlIn = textInput("GitHub / release link for updates (optional)", "url");
+      const msg = note("");
+      let force = false;
+      const go = button("Adopt into Apps", "btn-primary", async () => {
+        go.disabled = true;
+        setNote(msg, "Adopting…");
+        try {
+          await postJson("/api/apps/adopt", {
+            root: loc.root,
+            path: loc.path,
+            name: nameIn.value.trim(),
+            source_url: urlIn.value.trim(),
+            force,
+          });
+          appsState.loadedAt = 0;
+          if (!alive()) return;
+          closeSheet();
+          selectTab("home");
+          setLibraryTab("apps", true);
+        } catch (e) {
+          go.disabled = false;
+          if (e.data && e.data.managed_by === "gearlever" && !force) {
+            force = true;
+            go.textContent = "Adopt anyway (Gear Lever also manages it)";
+            go.className = "btn-danger";
+          }
+          setNote(msg, e.message, true);
+        }
+      });
+      body.append(
+        el("p", "card-meta", "Adds this AppImage to Library → Apps so PocketScope can track it."),
+        labelled("Name", nameIn),
+        labelled("Update link (optional)", urlIn),
+        go,
+        msg
+      );
+    });
   }
 
   function openInstallAbortSheet(job) {
@@ -2661,8 +3390,39 @@
   const libStatus = document.getElementById("lib-status");
   const libSearch = document.getElementById("lib-search");
   const libMore = document.getElementById("lib-more");
+  const libApps = document.getElementById("lib-apps");
+  const libSegBtns = Array.from(document.querySelectorAll(".lib-seg [data-lib]"));
   const LIB_CAP = 12; // recently played first; search finds the rest
-  const libState = { items: null, loadedAt: 0, loading: null, again: false, showAll: false, error: "" };
+  const libState = { tab: "games", items: null, loadedAt: 0, loading: null, again: false, showAll: false, error: "" };
+  const appsState = { apps: null, flatpak: null, loadedAt: 0, loading: null, error: "", checkingUpdates: false };
+
+  function setLibraryTab(tab, forceLoad) {
+    libState.tab = tab === "apps" ? "apps" : "games";
+    for (const b of libSegBtns) {
+      const on = b.dataset.lib === libState.tab;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-selected", String(on));
+    }
+    const isGames = libState.tab === "games";
+    libGrid.hidden = !isGames;
+    libApps.hidden = isGames;
+    if (isGames) {
+      libStatus.hidden = false;
+      renderLibrary();
+    } else {
+      libSearch.hidden = true;
+      libMore.hidden = true;
+      libStatus.hidden = true;
+      renderApps();
+      if (forceLoad || !appsState.loadedAt || Date.now() - appsState.loadedAt > 20000) {
+        void loadApps(Boolean(forceLoad));
+      }
+    }
+  }
+
+  for (const b of libSegBtns) {
+    b.addEventListener("click", () => setLibraryTab(b.dataset.lib));
+  }
 
   function steamDownText(err) {
     return err && [502, 503, 504].includes(err.status)
@@ -2726,6 +3486,7 @@
   }
 
   function renderLibrary() {
+    if (libState.tab !== "games") return;
     const items = libState.items;
     libGrid.replaceChildren();
     libMore.hidden = true;
@@ -2909,6 +3670,590 @@
   document.getElementById("home-link").addEventListener("click", () => void openDownloadFromHome());
   document.getElementById("home-jobs").addEventListener("click", openJobs);
   settingsBtn.addEventListener("click", openSettingsSheet);
+
+  async function loadApps(force, checkUpdates) {
+    if (appsState.loading && !checkUpdates) return appsState.loading;
+    if (!force && !checkUpdates && appsState.loadedAt && Date.now() - appsState.loadedAt < 20000) {
+      renderApps();
+      return;
+    }
+    appsState.loading = (async () => {
+      if (checkUpdates) appsState.checkingUpdates = true;
+      renderApps();
+      try {
+        const fpUrl = checkUpdates ? "/api/flatpak/status?updates=1" : "/api/flatpak/status";
+        const [appsRes, fpRes] = await Promise.all([apiJson("/api/apps/list"), apiJson(fpUrl)]);
+        appsState.apps = appsRes;
+        appsState.flatpak = fpRes;
+        appsState.error = "";
+        appsState.loadedAt = Date.now();
+      } catch (e) {
+        appsState.error = e.message;
+      } finally {
+        appsState.loading = null;
+        appsState.checkingUpdates = false;
+        if (libState.tab === "apps") renderApps();
+      }
+    })();
+    return appsState.loading;
+  }
+
+  function renderApps() {
+    if (libState.tab !== "apps") return;
+    libApps.replaceChildren();
+    if (!appsState.apps && !appsState.flatpak) {
+      if (appsState.error) {
+        libApps.append(note(appsState.error, true), button("Try again", "btn-ghost", () => void loadApps(true)));
+      } else {
+        libApps.appendChild(el("div", "fs-meta", "Loading your apps…"));
+      }
+      return;
+    }
+    if (appsState.error) libApps.appendChild(note(appsState.error, true));
+
+    const fp = appsState.flatpak || {};
+    const nv = fp.nvidia;
+    if (nv && !nv.ok && nv.warning) {
+      const warn = el("div", "apps-warn");
+      warn.appendChild(el("div", "", nv.warning));
+      if (nv.can_fix) {
+        const fixBtn = button("Update NVIDIA runtime", "btn-primary", async () => {
+          fixBtn.disabled = true;
+          try {
+            const data = await postJson("/api/flatpak/install", { nvidia_runtime: true });
+            if (data.job) upsertJob(data.job);
+            openJobs();
+          } catch (e) {
+            fixBtn.disabled = false;
+            showToast(e.message);
+          }
+        });
+        warn.appendChild(fixBtn);
+      }
+      libApps.appendChild(warn);
+    }
+
+    // 1. AppImages & Linux ports
+    const appData = appsState.apps || { apps: [], external: [] };
+    const appSec = el("div", "apps-sec");
+    const appHead = el("div", "apps-sec-head");
+    const checkAppBtn = button("Check updates", "btn-ghost", async () => {
+      checkAppBtn.disabled = true;
+      checkAppBtn.textContent = "Checking…";
+      try {
+        await postJson("/api/apps/check-updates", {});
+        await loadApps(true);
+      } catch (e) {
+        showToast(e.message);
+      } finally {
+        checkAppBtn.disabled = false;
+        checkAppBtn.textContent = "Check updates";
+      }
+    });
+    appHead.append(el("div", "card-kicker", "AppImages & Linux ports"), checkAppBtn);
+    appSec.appendChild(appHead);
+    const appList = el("div", "apps-list");
+    const managed = appData.apps || [];
+    const external = appData.external || [];
+    if (!managed.length && !external.length) {
+      appList.appendChild(el("div", "fs-meta", "No AppImages or Linux ports yet."));
+    }
+    for (const app of managed) {
+      const row = button("", "app-row", () => openTrackedAppSheet(app));
+      const main = el("div", "app-row-main");
+      const subBits = [app.kind === "port" ? "Linux port" : "AppImage"];
+      if (app.current_tag) subBits.push(app.current_tag);
+      if (app.update_status === "update" && app.latest_tag) subBits.push(`→ ${app.latest_tag}`);
+      main.append(el("div", "app-row-title", app.name), el("div", "app-row-sub", subBits.join(" · ")));
+      const badges = el("div", "app-badges");
+      if (app.running) badges.appendChild(el("span", "app-pill app-pill-run", "Running"));
+      if (app.update_status === "update") badges.appendChild(el("span", "app-pill app-pill-update", "Update"));
+      row.append(main, badges);
+      appList.appendChild(row);
+    }
+    for (const ext of external) {
+      const row = button("", "app-row app-row-muted", () => openExternalAppSheet(ext));
+      const main = el("div", "app-row-main");
+      const sub = [
+        ext.managed_by === "gearlever" ? "Gear Lever" : "External AppImage",
+        ext.version || "",
+        formatBytes(ext.size || 0),
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      main.append(el("div", "app-row-title", ext.name), el("div", "app-row-sub", sub));
+      row.append(main, el("span", "app-pill app-pill-muted", "Read-only"));
+      appList.appendChild(row);
+    }
+    appSec.appendChild(appList);
+    libApps.appendChild(appSec);
+
+    // 2. Flatpaks
+    const fpSec = el("div", "apps-sec");
+    const fpHead = el("div", "apps-sec-head");
+    const fpActions = el("div", "apps-sec-actions");
+    if (fp.available) {
+      const chkFp = button(appsState.checkingUpdates ? "Checking…" : "Check updates", "btn-ghost", () => void loadApps(true, true));
+      chkFp.disabled = appsState.checkingUpdates;
+      fpActions.appendChild(chkFp);
+      const userUpdates = (fp.updates && fp.updates.user) || [];
+      if (userUpdates.length) {
+        const upAll = button(`Update all (${userUpdates.length})`, "btn-secondary", async () => {
+          upAll.disabled = true;
+          try {
+            const data = await postJson("/api/flatpak/update", {});
+            if (data.job) upsertJob(data.job);
+            openJobs();
+          } catch (e) {
+            upAll.disabled = false;
+            showToast(e.message);
+          }
+        });
+        fpActions.appendChild(upAll);
+      }
+    }
+    fpHead.append(el("div", "card-kicker", "Flatpaks"), fpActions);
+    fpSec.appendChild(fpHead);
+
+    if (!fp.available) {
+      fpSec.appendChild(el("div", "fs-meta", fp.error || "Flatpak isn't installed on this PC."));
+      libApps.appendChild(fpSec);
+      return;
+    }
+    if (!fp.flathub_user) {
+      const en = button("Enable Flathub for your user", "btn-secondary", async () => {
+        en.disabled = true;
+        try {
+          await postJson("/api/flatpak/remotes/enable-flathub", {});
+          await loadApps(true);
+        } catch (e) {
+          en.disabled = false;
+          showToast(e.message);
+        }
+      });
+      fpSec.appendChild(en);
+    }
+
+    const userApps = fp.apps || [];
+    const updateIds = new Set(((fp.updates && fp.updates.user) || []).map((u) => u.app_id));
+    const userList = el("div", "apps-list");
+    if (!userApps.length) {
+      userList.appendChild(el("div", "fs-meta", "No user Flatpaks installed."));
+    }
+    for (const a of userApps) {
+      const row = button("", "app-row", () => openFlatpakSheet(a, false));
+      const main = el("div", "app-row-main");
+      main.append(
+        el("div", "app-row-title", a.name || a.app_id),
+        el("div", "app-row-sub", [a.app_id, a.version].filter(Boolean).join(" · "))
+      );
+      const badges = el("div", "app-badges");
+      if (a.running) badges.appendChild(el("span", "app-pill app-pill-run", "Running"));
+      if (updateIds.has(a.app_id)) badges.appendChild(el("span", "app-pill app-pill-update", "Update"));
+      row.append(main, badges);
+      userList.appendChild(row);
+    }
+    fpSec.appendChild(userList);
+
+    const sysApps = fp.system_apps || [];
+    if (sysApps.length) {
+      const det = el("details", "apps-sys");
+      det.appendChild(el("summary", "", `System apps (${sysApps.length}) — update in Desktop Mode`));
+      const sysList = el("div", "apps-list");
+      for (const a of sysApps) {
+        const row = button("", "app-row app-row-muted", () => openFlatpakSheet(a, true));
+        const main = el("div", "app-row-main");
+        main.append(
+          el("div", "app-row-title", a.name || a.app_id),
+          el("div", "app-row-sub", [a.app_id, a.version].filter(Boolean).join(" · "))
+        );
+        row.append(main, el("span", "app-pill app-pill-muted", "System"));
+        sysList.appendChild(row);
+      }
+      det.appendChild(sysList);
+      fpSec.appendChild(det);
+    }
+    libApps.appendChild(fpSec);
+  }
+
+  function openTrackedAppSheet(app) {
+    openSheet(app.name, (body) => {
+      const alive = sheetGuard();
+      const msg = note("");
+      const where = app.loc ? `${rootLabel(app.loc.root)}${app.loc.path ? ` / ${app.loc.path}` : ""}` : app.path;
+      const metaText = [app.kind === "port" ? "Linux port" : "AppImage", app.current_tag || "", where].filter(Boolean).join(" · ");
+      const choicesBox = el("div", "dl-box");
+      body.append(el("p", "card-meta", metaText), choicesBox);
+
+      if (app.can_update) {
+        const upLabel = app.update_status === "update" && app.latest_tag ? `Update to ${app.latest_tag}` : "Update";
+        const upBtn = button(upLabel, "btn-primary", async () => {
+          upBtn.disabled = true;
+          setNote(msg, "Starting update…");
+          try {
+            const data = await postJson("/api/apps/update", { id: app.id });
+            if (data.job) upsertJob(data.job);
+            if (alive()) {
+              closeSheet();
+              openJobs();
+            }
+          } catch (e) {
+            upBtn.disabled = false;
+            if (e.data && Array.isArray(e.data.choices) && e.data.choices.length) {
+              setNote(msg, "Pick the file to update with:");
+              choicesBox.replaceChildren(
+                ...e.data.choices.map((c) =>
+                  button(c, "btn-secondary", async () => {
+                    try {
+                      const d = await postJson("/api/apps/update", { id: app.id, asset: c });
+                      if (d.job) upsertJob(d.job);
+                      if (alive()) {
+                        closeSheet();
+                        openJobs();
+                      }
+                    } catch (err) {
+                      setNote(msg, err.message, true);
+                    }
+                  })
+                )
+              );
+            } else {
+              setNote(msg, e.message, true);
+            }
+          }
+        });
+        const chkBtn = button("Check updates", "btn-secondary", async () => {
+          chkBtn.disabled = true;
+          try {
+            const r = await postJson("/api/apps/check-updates", { id: app.id });
+            const item = (r.results || [])[0] || {};
+            setNote(
+              msg,
+              item.status === "update"
+                ? `Update available: ${item.latest_tag}`
+                : item.status === "up_to_date"
+                  ? "Already on the latest release."
+                  : item.error || `Status: ${item.status || "unknown"}`
+            );
+            void loadApps(true);
+          } catch (e) {
+            setNote(msg, e.message, true);
+          } finally {
+            chkBtn.disabled = false;
+          }
+        });
+        body.append(upBtn, chkBtn);
+      }
+
+      if (app.has_prev) {
+        const rbBtn = button(`Roll back${app.prev_tag ? ` to ${app.prev_tag}` : ""}`, "btn-secondary", async () => {
+          rbBtn.disabled = true;
+          try {
+            await postJson("/api/apps/rollback", { id: app.id });
+            appsState.loadedAt = 0;
+            void loadApps(true);
+            if (alive()) {
+              closeSheet();
+              showToast(`Rolled back “${app.name}”.`);
+            }
+          } catch (e) {
+            rbBtn.disabled = false;
+            setNote(msg, e.message, true);
+          }
+        });
+        body.appendChild(rbBtn);
+      }
+
+      if (app.steam_appid) {
+        body.appendChild(button("Open in Games", "btn-secondary", () => openGameSheet({ appid: app.steam_appid, name: app.name })));
+      } else if (app.loc) {
+        body.appendChild(
+          button("Add to Steam…", "btn-secondary", () =>
+            openWizardAt(app.loc, { appId: app.id, moveAppimage: false })
+          )
+        );
+      }
+      if (app.loc) {
+        body.appendChild(button("Open folder", "btn-secondary", () => openInFiles(app.loc.root, parentPath(app.loc.path))));
+      }
+      body.appendChild(
+        button("Remove", "btn-danger", () => openAppRemoveSheet(app))
+      );
+      body.appendChild(msg);
+    });
+  }
+
+  function openAppRemoveSheet(app) {
+    openSheet(`Remove ${app.name}?`, (body) => {
+      const alive = sheetGuard();
+      const delFiles = checkRow("Also move the app's files to the Trash", false);
+      const delSteam = checkRow("Also remove its Steam shortcut", false);
+      delSteam.lab.hidden = !app.steam_appid;
+      const msg = note("");
+      const go = button("Remove app", "btn-danger", async () => {
+        go.disabled = true;
+        try {
+          const r = await postJson("/api/apps/remove", { id: app.id, delete_files: delFiles.box.checked });
+          if (delSteam.box.checked && r.steam_appid) {
+            try {
+              await postJson(`/api/steam/shortcuts/${encodeURIComponent(r.steam_appid)}/remove`, { delete_prefix: false });
+              void loadLibrary(true);
+            } catch {}
+          }
+          appsState.loadedAt = 0;
+          void loadApps(true);
+          if (!alive()) return;
+          closeSheet();
+          if (r.trashed && r.trashed.length && r.trashed[0].trash_id) {
+            showUndoToast(`Moved “${app.name}” to the Trash`, r.trashed[0].trash_id);
+          } else {
+            showToast(`Removed “${app.name}” from Apps.`);
+          }
+        } catch (e) {
+          go.disabled = false;
+          setNote(msg, e.message, true);
+        }
+      });
+      body.append(
+        el("p", "card-meta", "Removes PocketScope's tracking for this app."),
+        delFiles.lab,
+        delSteam.lab,
+        go,
+        msg
+      );
+    });
+  }
+
+  function openExternalAppSheet(ext) {
+    openSheet(ext.name, (body) => {
+      const where = ext.loc ? `${rootLabel(ext.loc.root)}${ext.loc.path ? ` / ${ext.loc.path}` : ""}` : "";
+      const noteText =
+        ext.managed_by === "gearlever"
+          ? "Managed by Gear Lever. PocketScope leaves it read-only unless you adopt it."
+          : "External AppImage found in your AppImages folder.";
+      body.append(el("p", "card-meta", [noteText, where].filter(Boolean).join(" · ")));
+      if (ext.loc) {
+        body.append(
+          button("Adopt into PocketScope", "btn-primary", () => openAdoptSheet({ ...ext.loc, name: ext.name })),
+          button("Add to Steam…", "btn-secondary", () => openWizardAt(ext.loc, { moveAppimage: false })),
+          button("Open folder", "btn-secondary", () => openInFiles(ext.loc.root, parentPath(ext.loc.path)))
+        );
+      }
+    });
+  }
+
+  function openFlatpakSheet(app, isSystem) {
+    openSheet(app.name || app.app_id, (body) => {
+      const alive = sheetGuard();
+      const msg = note("");
+      const subBits = [app.app_id, app.version, isSystem ? "System Flatpak — update in Desktop Mode" : "User Flatpak"].filter(Boolean);
+      body.append(el("p", "card-meta", subBits.join(" · ")));
+
+      if (!isSystem) {
+        const upBtn = button("Update", "btn-primary", async () => {
+          upBtn.disabled = true;
+          try {
+            const data = await postJson("/api/flatpak/update", { app_id: app.app_id });
+            if (data.job) upsertJob(data.job);
+            if (alive()) {
+              closeSheet();
+              openJobs();
+            }
+          } catch (e) {
+            upBtn.disabled = false;
+            setNote(msg, e.message, true);
+          }
+        });
+        body.appendChild(upBtn);
+      }
+
+      // Folder access
+      const grantsCard = el("div", "card wiz-card");
+      const grantsList = el("div", "apps-list");
+      grantsCard.append(el("div", "card-kicker", "Folder access"), grantsList);
+      const grantBtn = button("Grant folder access…", "btn-secondary", () => openGrantFolderSheet(app, () => void loadOverrides()));
+      grantsCard.appendChild(grantBtn);
+      body.appendChild(grantsCard);
+
+      async function loadOverrides() {
+        grantsList.replaceChildren(el("div", "fs-meta", "Loading folder permissions…"));
+        try {
+          const data = await apiJson(`/api/flatpak/overrides?${new URLSearchParams({ app_id: app.app_id }).toString()}`);
+          if (!alive()) return;
+          grantsList.replaceChildren();
+          const grants = data.grants || [];
+          if (!grants.length) {
+            grantsList.appendChild(el("div", "fs-meta", "No extra folder grants."));
+          }
+          for (const g of grants) {
+            const row = el("div", "grant-row");
+            const lbl = `${g.path || g.entry}${g.mode === "ro" ? " (read-only)" : ""}${g.negated ? " (blocked)" : ""}`;
+            row.appendChild(el("span", "grant-path", lbl));
+            if (g.can_revoke) {
+              const rev = button("Revoke", "btn-ghost", async () => {
+                rev.disabled = true;
+                try {
+                  await postJson("/api/flatpak/overrides", { action: "revoke", app_id: app.app_id, entry: g.entry });
+                  await loadOverrides();
+                } catch (e) {
+                  rev.disabled = false;
+                  setNote(msg, e.message, true);
+                }
+              });
+              row.appendChild(rev);
+            }
+            grantsList.appendChild(row);
+          }
+        } catch (e) {
+          if (alive()) grantsList.replaceChildren(note(e.message, true));
+        }
+      }
+      void loadOverrides();
+
+      // Add to Steam
+      const steamBtn = button("Add to Steam…", "btn-secondary", () => openFlatpakShortcutSheet(app));
+      body.appendChild(steamBtn);
+
+      if (!isSystem) {
+        body.appendChild(button("Uninstall…", "btn-danger", () => openFlatpakUninstallSheet(app)));
+      }
+      body.appendChild(msg);
+    });
+  }
+
+  function openGrantFolderSheet(app, onDone) {
+    openSheet(`Grant folder to ${app.name || app.app_id}`, (body) => {
+      const alive = sheetGuard();
+      const msg = note("Loading folders…");
+      const dest = { root: "", path: "" };
+      const ro = checkRow("Read-only access", false);
+      const pickerHolder = el("div", "dl-box");
+      const destText = el("div", "fs-meta");
+      const go = button("Grant access", "btn-primary");
+      go.disabled = true;
+      body.append(destText, pickerHolder, ro.lab, go, msg);
+
+      void (async () => {
+        try {
+          await ensureRoots();
+          if (!alive()) return;
+          dest.root = (fsState.roots[0] || {}).id || "";
+          const picker = folderPicker(dest, () => {
+            destText.textContent = `${rootLabel(dest.root)}${dest.path ? ` / ${dest.path}` : ""}`;
+            go.disabled = !dest.path;
+          });
+          destText.textContent = `${rootLabel(dest.root)} (pick a subfolder)`;
+          pickerHolder.appendChild(picker.el);
+          setNote(msg, "");
+          void picker.show();
+        } catch (e) {
+          if (alive()) setNote(msg, e.message, true);
+        }
+      })();
+
+      go.addEventListener("click", async () => {
+        if (!dest.path) return setNote(msg, "Pick a subfolder inside your storage.", true);
+        go.disabled = true;
+        try {
+          await postJson("/api/flatpak/overrides", {
+            action: "grant",
+            app_id: app.app_id,
+            root: dest.root,
+            path: dest.path,
+            read_only: ro.box.checked,
+          });
+          if (!alive()) return;
+          openFlatpakSheet(app, Boolean(app.read_only));
+          if (onDone) onDone();
+        } catch (e) {
+          go.disabled = false;
+          setNote(msg, e.message, true);
+        }
+      });
+    });
+  }
+
+  function openFlatpakShortcutSheet(app) {
+    openSheet(`Add ${app.name || app.app_id} to Steam`, (body) => {
+      const alive = sheetGuard();
+      const nameIn = textInput("Shortcut name");
+      nameIn.value = app.name || app.app_id;
+      const adv = el("details", "st-advanced");
+      adv.appendChild(el("summary", "", "Advanced"));
+      const ld = checkRow('Launch with LD_PRELOAD="" (fixes some native apps on NVIDIA; the Steam overlay then stays off)', false);
+      adv.appendChild(ld.lab);
+      const msg = note("");
+      const go = button("Add to Steam", "btn-primary", async () => {
+        go.disabled = true;
+        setNote(msg, "Talking to Steam…");
+        try {
+          await postJson("/api/flatpak/shortcut", {
+            app_id: app.app_id,
+            name: nameIn.value.trim(),
+            clear_ld_preload: ld.box.checked,
+          });
+          void loadLibrary(true);
+          if (!alive()) return;
+          closeSheet();
+          showToast(`Added “${nameIn.value.trim() || app.name}” to Steam.`);
+        } catch (e) {
+          go.disabled = false;
+          setNote(msg, e.status === 503 ? steamDownText(e) : e.message, true);
+        }
+      });
+      body.append(labelled("Name in Steam", nameIn), adv, go, msg);
+    });
+  }
+
+  function openFlatpakUninstallSheet(app) {
+    openSheet(`Uninstall ${app.name || app.app_id}?`, (body) => {
+      const alive = sheetGuard();
+      const preview = note("Checking app data size…");
+      const del = checkRow("Also move app data to the Trash", false);
+      del.lab.hidden = true;
+      const msg = note("");
+      const go = button("Uninstall", "btn-danger", async () => {
+        go.disabled = true;
+        try {
+          const data = await postJson("/api/flatpak/uninstall", {
+            app_id: app.app_id,
+            delete_data: del.box.checked,
+          });
+          if (data.job) upsertJob(data.job);
+          if (alive()) {
+            closeSheet();
+            openJobs();
+          }
+        } catch (e) {
+          go.disabled = false;
+          setNote(msg, e.message, true);
+        }
+      });
+      body.append(preview, del.lab, go, msg);
+      void (async () => {
+        try {
+          const info = await postJson("/api/flatpak/uninstall", { app_id: app.app_id, dry_run: true });
+          if (!alive()) return;
+          if (info.running) {
+            setNote(preview, "This app is currently running. Close it first.", true);
+            go.disabled = true;
+            return;
+          }
+          if (info.data_shared) {
+            preview.textContent = "App data is shared with the system install, so it will be kept.";
+          } else if (info.data_exists) {
+            preview.textContent = `App data (${formatBytes(info.data_bytes || 0)}) is kept by default.`;
+            del.lab.childNodes[1].textContent = ` Also move app data to the Trash (${formatBytes(info.data_bytes || 0)})`;
+            del.lab.hidden = false;
+          } else {
+            preview.textContent = "This app has no local user data folder.";
+          }
+        } catch (e) {
+          if (alive()) setNote(preview, e.message, true);
+        }
+      })();
+    });
+  }
 
   async function loadDir(rootId, relPath) {
     showFsError("");
