@@ -156,6 +156,26 @@ class TestFileManagerRoutes(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r_del.status, 200)
         self.assertFalse((self.root_dir / "RenamedFolder").exists())
 
+    async def test_get_roots_marks_home_root(self) -> None:
+        home_dir = self.base / "fake_home"
+        sub_home = home_dir / "Games"
+        drive_dir = self.base / "sd_card"
+        sub_home.mkdir(parents=True)
+        drive_dir.mkdir()
+        fm = FileManager(
+            settings=self.settings,
+            roots=[
+                FileRoot(id="home", label="Home", path=home_dir),
+                FileRoot(id="parent", label="Base", path=self.base),
+                FileRoot(id="sd-card", label="SD Card", path=drive_dir),
+            ],
+            home=home_dir,
+        )
+        by_id = {r["id"]: r for r in fm.get_roots()}
+        self.assertTrue(by_id["home"]["is_home"])
+        self.assertTrue(by_id["parent"]["is_home"])
+        self.assertFalse(by_id["sd-card"]["is_home"])
+
 
 if __name__ == "__main__":
     unittest.main()

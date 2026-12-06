@@ -401,17 +401,27 @@ class FileManager:
     def get_roots(self) -> list[dict[str, Any]]:
         """Serialize browsable roots with disk usage info."""
         out: list[dict[str, Any]] = []
+        home_real = _real(self.home)
         for root in self.current_roots():
             try:
                 usage = self.disk_usage(root.path)
             except OSError:
                 usage = {"free_bytes": 0, "total_bytes": 0}
+            root_real = _real(root.path)
+            is_home = bool(
+                root_real
+                and (
+                    root_real == "/"
+                    or (home_real and os.path.commonpath([root_real, home_real]) == root_real)
+                )
+            )
             out.append(
                 {
                     "id": root.id,
                     "label": root.label,
                     "free_bytes": usage["free_bytes"],
                     "total_bytes": usage["total_bytes"],
+                    "is_home": is_home,
                 }
             )
         return out

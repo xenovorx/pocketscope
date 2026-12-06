@@ -451,7 +451,8 @@
     window.clearTimeout(undoToast.timer);
   }
 
-  function showUndoToast(text, trashId) {
+  function showUndoToast(text, trashIds) {
+    const ids = (Array.isArray(trashIds) ? trashIds : [trashIds]).filter(Boolean);
     hideUndoToast();
     const t = el("div", "toast");
     t.setAttribute("role", "status");
@@ -459,9 +460,12 @@
     const undo = button("Undo", "toast-btn", async () => {
       undo.disabled = true;
       try {
-        const res = await postJson("/api/fs/restore", { trash_id: trashId });
+        let lastRes = null;
+        for (const id of ids) {
+          lastRes = await postJson("/api/fs/restore", { trash_id: id });
+        }
         hideUndoToast();
-        if (fsState.loaded && res.root === fsState.root) await loadDir(fsState.root, fsState.path);
+        if (fsState.loaded && lastRes && lastRes.root === fsState.root) await loadDir(fsState.root, fsState.path);
       } catch (err) {
         label.textContent = err.message;
         undo.hidden = true;
@@ -780,7 +784,7 @@
       if (job.kind === "app_install" && meta.root && meta.path) {
         actions.appendChild(
           jobButton("Add to Steam…", "btn-primary", () =>
-            openWizardAt({ root: meta.root, path: meta.path }, { appId: meta.app_id || "", moveAppimage: false })
+            openWizardAt({ root: meta.root, path: meta.path }, { appId: meta.app_id || "", moveAppimage: false, lockAppimagePath: true })
           )
         );
       }
@@ -1016,6 +1020,11 @@
   function rootLabel(rootId) {
     const r = fsState.roots.find((x) => x.id === rootId);
     return r ? r.label : rootId || "Root";
+  }
+
+  function isHomeRoot(rootId) {
+    const r = fsState.roots.find((x) => x.id === rootId);
+    return r ? (typeof r.is_home === "boolean" ? r.is_home : r.id === "home") : rootId === "home";
   }
 
   function folderPicker(dest, onChange) {
@@ -1760,6 +1769,7 @@
         tool: "", // Proton version (Advanced; "" = Steam's default)
         ldPreload: false,
         moveAppimage: false,
+        lockAppimagePath: false,
         name: "",
         jobId: "",
         appid: 0,
@@ -2058,20 +2068,44 @@
         st = steam;
       } catch (e) {
         if (!alive()) return;
-        setNote(status, e.message, true);
-        view.appendChild(button("Pick something else", "btn-secondary", () => wizGo("pick")));
+        if (wiz.appMeta) {
+          setNote(status, `${wiz.appName || "App"} was installed and saved in Apps, but couldn't check Steam: ${e.message}`, true);
+          view.append(
+            button("Keep in Apps only", "btn-primary", () => wizGo("appdone")),
+            button("Try again", "btn-secondary", () => wizGo("found"))
+          );
+        } else {
+          setNote(status, e.message, true);
+          view.appendChild(button("Pick something else", "btn-secondary", () => wizGo("pick")));
+        }
         return;
       }
       if (!alive()) return;
       if (!st.available) {
-        setNote(status, "Steam isn't running on the PC. Start it (Game Mode) and try again.", true);
-        view.appendChild(button("Try again", "btn-primary", () => wizGo("found")));
+        if (wiz.appMeta) {
+          setNote(status, `${wiz.appName || "App"} was installed and saved in Apps. Steam isn't running on the PC — start it (Game Mode) to add a shortcut, or keep it in Apps only.`);
+          view.append(
+            button("Keep in Apps only", "btn-primary", () => wizGo("appdone")),
+            button("Try again", "btn-secondary", () => wizGo("found"))
+          );
+        } else {
+          setNote(status, "Steam isn't running on the PC. Start it (Game Mode) and try again.", true);
+          view.appendChild(button("Try again", "btn-primary", () => wizGo("found")));
+        }
         return;
       }
       const cands = wiz.scan.candidates || [];
       if (!cands.length) {
-        setNote(status, "No game found here. Pick the folder the game was unpacked into, or its installer.", true);
-        view.appendChild(button("Pick something else", "btn-secondary", () => wizGo("pick")));
+        if (wiz.appMeta) {
+          setNote(status, `${wiz.appName || "App"} was installed and saved in Apps, but PocketScope didn't find a game file to add to Steam.`);
+          view.append(
+            button("Keep in Apps only", "btn-primary", () => wizGo("appdone")),
+            button("Try again", "btn-secondary", () => wizGo("found"))
+          );
+        } else {
+          setNote(status, "No game found here. Pick the folder the game was unpacked into, or its installer.", true);
+          view.appendChild(button("Pick something else", "btn-secondary", () => wizGo("pick")));
+        }
         return;
       }
       status.remove();
@@ -2193,7 +2227,7 @@
       const ld = checkRow('Launch with LD_PRELOAD="" (fixes some native games on NVIDIA; the Steam overlay then stays off)', wiz.ldPreload);
       ld.box.addEventListener("change", () => (wiz.ldPreload = ld.box.checked));
       adv.appendChild(ld.lab);
-      if (/\.appimage$/i.test(c.name)) {
+      if (/\.appimage$/i.test(c.name) && !wiz.lockAppimagePath) {
         const mv = checkRow("Move the AppImage to ~/AppImages", wiz.moveAppimage);
         mv.box.addEventListener("change", () => (wiz.moveAppimage = mv.box.checked));
         adv.appendChild(mv.lab);
@@ -2362,6 +2396,7 @@
           wiz.mode = "";
           wiz.modeTouched = false;
           wiz.moveAppimage = false;
+          wiz.lockAppimagePath = true;
           wizGo("found");
         } else {
           wizGo("appdone");
@@ -2675,7 +2710,7 @@
             path: c.loc.path,
             name: finalName,
             compat_tool: win ? wiz.tool : "",
-            move_appimage: !win && wiz.moveAppimage,
+            move_appimage: !win && !wiz.lockAppimagePath && wiz.moveAppimage,
             clear_ld_preload: !win && wiz.ldPreload,
           });
           sc = data.shortcut || {};
@@ -2770,7 +2805,7 @@
       if (!r) return;
       const assets = r.assets || [];
       if (!assets.length) {
-        resultBox.appendChild(note("No Linux x86-64 files were found in this release.", true));
+        resultBox.appendChild(note("No Linux x86-64 files were found in this release.", "job-error"));
         return;
       }
       const installable = assets.filter((a) => a.installable);
@@ -2785,7 +2820,9 @@
       relabel();
 
       const card = el("div", "card wiz-card");
-      const relInfo = r.release ? `${r.release.name || r.release.tag || "Release"}${r.release.tag ? ` (${r.release.tag})` : ""}` : "Direct link";
+      const relName = r.release ? r.release.name || r.release.tag || "Release" : "";
+      const relTag = r.release && r.release.tag && r.release.tag !== relName ? ` (${r.release.tag})` : "";
+      const relInfo = r.release ? `${relName}${relTag}` : "Direct link";
       card.appendChild(el("div", "card-kicker", relInfo));
       if (r.skipped) card.appendChild(note(`${r.skipped} non-Linux file(s) hidden.`));
 
@@ -2960,7 +2997,7 @@
       );
     } else {
       view.append(
-        note((job && job.error) || "The install did not finish.", true),
+        note((job && job.error) || "The install did not finish.", "job-error"),
         button("Try again", "btn-primary", () => wizGo("applink")),
         button("Close", "btn-ghost", closeSheet)
       );
@@ -3208,7 +3245,7 @@
       );
     } else {
       view.append(
-        note((job && job.error) || "The Flatpak install did not finish.", true),
+        note((job && job.error) || "The Flatpak install did not finish.", "job-error"),
         button("Back to search", "btn-primary", () => wizGo("flathub")),
         button("Close", "btn-ghost", closeSheet)
       );
@@ -3704,13 +3741,13 @@
     libApps.replaceChildren();
     if (!appsState.apps && !appsState.flatpak) {
       if (appsState.error) {
-        libApps.append(note(appsState.error, true), button("Try again", "btn-ghost", () => void loadApps(true)));
+        libApps.append(note(appsState.error, "job-error"), button("Try again", "btn-ghost", () => void loadApps(true)));
       } else {
         libApps.appendChild(el("div", "fs-meta", "Loading your apps…"));
       }
       return;
     }
-    if (appsState.error) libApps.appendChild(note(appsState.error, true));
+    if (appsState.error) libApps.appendChild(note(appsState.error, "job-error"));
 
     const fp = appsState.flatpak || {};
     const nv = fp.nvidia;
@@ -3970,7 +4007,7 @@
       } else if (app.loc) {
         body.appendChild(
           button("Add to Steam…", "btn-secondary", () =>
-            openWizardAt(app.loc, { appId: app.id, moveAppimage: false })
+            openWizardAt(app.loc, { appId: app.id, moveAppimage: false, lockAppimagePath: true })
           )
         );
       }
@@ -4005,8 +4042,9 @@
           void loadApps(true);
           if (!alive()) return;
           closeSheet();
-          if (r.trashed && r.trashed.length && r.trashed[0].trash_id) {
-            showUndoToast(`Moved “${app.name}” to the Trash`, r.trashed[0].trash_id);
+          const trashIds = (r.trashed || []).map((t) => t && t.trash_id).filter(Boolean);
+          if (trashIds.length) {
+            showUndoToast(`Removed “${app.name}” from Apps; files moved to the Trash`, trashIds);
           } else {
             showToast(`Removed “${app.name}” from Apps.`);
           }
@@ -4036,7 +4074,7 @@
       if (ext.loc) {
         body.append(
           button("Adopt into PocketScope", "btn-primary", () => openAdoptSheet({ ...ext.loc, name: ext.name })),
-          button("Add to Steam…", "btn-secondary", () => openWizardAt(ext.loc, { moveAppimage: false })),
+          button("Add to Steam…", "btn-secondary", () => openWizardAt(ext.loc, { moveAppimage: false, lockAppimagePath: true })),
           button("Open folder", "btn-secondary", () => openInFiles(ext.loc.root, parentPath(ext.loc.path)))
         );
       }
@@ -4106,7 +4144,7 @@
             grantsList.appendChild(row);
           }
         } catch (e) {
-          if (alive()) grantsList.replaceChildren(note(e.message, true));
+          if (alive()) grantsList.replaceChildren(note(e.message, "job-error"));
         }
       }
       void loadOverrides();
@@ -4134,16 +4172,21 @@
       go.disabled = true;
       body.append(destText, pickerHolder, ro.lab, go, msg);
 
+      function updateDest() {
+        const blocked = !dest.root || (isHomeRoot(dest.root) && !dest.path);
+        destText.textContent = blocked
+          ? `${rootLabel(dest.root)} (pick a subfolder)`
+          : `${rootLabel(dest.root)}${dest.path ? ` / ${dest.path}` : " (whole drive)"}`;
+        go.disabled = blocked;
+      }
+
       void (async () => {
         try {
           await ensureRoots();
           if (!alive()) return;
           dest.root = (fsState.roots[0] || {}).id || "";
-          const picker = folderPicker(dest, () => {
-            destText.textContent = `${rootLabel(dest.root)}${dest.path ? ` / ${dest.path}` : ""}`;
-            go.disabled = !dest.path;
-          });
-          destText.textContent = `${rootLabel(dest.root)} (pick a subfolder)`;
+          const picker = folderPicker(dest, updateDest);
+          updateDest();
           pickerHolder.appendChild(picker.el);
           setNote(msg, "");
           void picker.show();
@@ -4153,7 +4196,9 @@
       })();
 
       go.addEventListener("click", async () => {
-        if (!dest.path) return setNote(msg, "Pick a subfolder inside your storage.", true);
+        if (!dest.root || (isHomeRoot(dest.root) && !dest.path)) {
+          return setNote(msg, "Pick a subfolder inside Home, or a drive.", true);
+        }
         go.disabled = true;
         try {
           await postJson("/api/flatpak/overrides", {

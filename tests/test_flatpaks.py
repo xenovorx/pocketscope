@@ -529,6 +529,12 @@ class TestOverrides(FlatpakBase):
         res = await self.mgr.revoke("info.cemu.Cemu", os.path.realpath(self.home / "Downloads") + ":ro")
         self.assertEqual(res["grants"], [])
         self.assertNotIn("filesystems=", f.read_text())
+        # Top folder of a separate drive is allowed even when rel is empty.
+        res = await self.mgr.grant("info.cemu.Cemu", "drive", "")
+        drive_real = os.path.realpath(self.drive)
+        self.assertEqual([g["entry"] for g in res["grants"]], [drive_real])
+        self.assertEqual(res["grants"][0]["loc"], {"root": "drive", "path": ""})
+        await self.mgr.revoke("info.cemu.Cemu", drive_real)
         with self.assertRaises(FileError) as cm:
             await self.mgr.revoke("info.cemu.Cemu", "/nope")
         self.assertEqual(cm.exception.status, 404)

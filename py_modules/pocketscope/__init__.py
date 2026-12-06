@@ -1,3 +1,3 @@
 """PocketScope backend package."""
 
-__version__ = "0.3.0-dev.1"
+__version__ = "0.3.0-dev.2"

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
 import math
 import shutil
@@ -28,6 +29,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zipfile
 import zlib
 from pathlib import Path
 from typing import Any
@@ -165,6 +167,13 @@ def fake_steam(home: Path, base: Path, fm: FileManager, jobs: JobManager) -> sg.
         return res
 
     games._js = js  # type: ignore[method-assign]
+    games.steam_down = False  # type: ignore[attr-defined]
+    async def guarded_js(body: str, timeout: float = 10.0, **args: Any) -> Any:
+        if games.steam_down:
+            raise sg.SteamError(503, "Steam is not running")
+        return await js(body, timeout=timeout, **args)
+
+    games._js = guarded_js  # type: ignore[method-assign]
     games.fake = fake  # type: ignore[attr-defined]
     games.grid = grid  # type: ignore[attr-defined]
     return games
@@ -211,8 +220,13 @@ async def main() -> int:
     _w(bat / "status", "Discharging")
     _w(sysr / "class" / "hwmon" / "hwmon0" / "temp1_input", "68000")
     home = demo_files(tmp)
+    roots = [FileRoot(id="home", label="Home", path=home)]
+    if check_dir:
+        drive = tmp / "sd-card"
+        (drive / "Games").mkdir(parents=True, exist_ok=True)
+        roots.append(FileRoot(id="sd-card", label="SD Card", path=drive))
     settings = SettingsStore(tmp / "settings")
-    fm = FileManager(settings=settings, roots=[FileRoot(id="home", label="Home", path=home)])
+    fm = FileManager(settings=settings, roots=roots)
     jobs = JobManager(tmp / "state")
     hub = TelemetryHub(
         TelemetryCollector(
@@ -262,6 +276,13 @@ async def main() -> int:
         mock_port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
         forge.base = f"http://127.0.0.1:{mock_port}"
         forge.add("o/demo", "v1.0.0", {"Demo-v1-x86_64.AppImage": fake_elf(tail=b"v1")})
+        port_buf = io.BytesIO()
+        with zipfile.ZipFile(port_buf, "w") as zf:
+            zi = zipfile.ZipInfo("PortGame/portgame")
+            zi.external_attr = 0o100755 << 16
+            zf.writestr(zi, fake_elf(tail=b"port"))
+        forge.add("o/port", "v1.0.0", {"PortGame-Linux-x86_64.zip": port_buf.getvalue()})
+        forge.releases["o/port"]["name"] = "v1.0.0"
         nv_file = tmp / "nvidia-ver"
         nv_file.write_text("620.73.04\n", encoding="ascii")
         fake_fp = FakeFlatpak(tmp)
@@ -348,7 +369,7 @@ async def main() -> int:
             if check_dir:
                 await check_8a(js, shot, tab, home)
                 await check_9a(js, shot, tab, home, games, sgdb, uinput)
-                await check_9d(js, shot, tab, forge, fake_fp)
+                await check_9d(js, shot, tab, forge, fake_fp, home, games)
                 if console_errors:
                     raise RuntimeError(f"console errors: {console_errors}")
                 print("8a + 9a + 9d check: OK, no JS errors")
@@ -678,7 +699,7 @@ async def check_9a(js: Any, shot: Any, tab: Any, home: Path, games: Any, sgdb: D
 
 
 
-async def check_9d(js: Any, shot: Any, tab: Any, forge: Any, fake_fp: Any) -> None:
+async def check_9d(js: Any, shot: Any, tab: Any, forge: Any, fake_fp: Any, home: Path, games: Any) -> None:
     """Phase 9d walk: AppImage/GitHub link wizard, Flathub search/install,
     Library -> Apps (NVIDIA warning, updates, rollback, grants, uninstall preview),
     and Files -> .flatpakref wizard."""
@@ -733,6 +754,7 @@ async def check_9d(js: Any, shot: Any, tab: Any, forge: Any, fake_fp: Any) -> No
     await until("__t.sheetText().toLowerCase().includes('demo-v1-x86_64.appimage')", "resolved asset listed")
     txt = await sheet_text()
     expect("saves to ~/appimages" in txt and "change folder" in txt, "applink shows default destination folder")
+    expect(await js("document.querySelector('#fs-sheet-body .card-kicker')?.textContent.trim()") == "Release v1.0.0 (v1.0.0)", "release header shows name and differing tag")
     expect(words_ok(await main_text()), "applink: clean wording")
     await shot("9d-applink")
     await js("__t.click('#fs-sheet-body button', 'Install')")
@@ -763,6 +785,35 @@ async def check_9d(js: Any, shot: Any, tab: Any, forge: Any, fake_fp: Any) -> No
     await until("!__t.sheet()", "Rollback closed sheet")
     await until("document.getElementById('lib-apps').innerText.toLowerCase().includes('v1.0.0')", "Apps shows v1.0.0 after rollback")
 
+    # 3b. Tracked AppImage hides "Move the AppImage to ~/AppImages" in Add to Steam.
+    await js("__t.click('#lib-apps .app-row', 'demo')")
+    await until("__t.sheetText().toLowerCase().includes('add to steam')", "Tracked app sheet offers Add to Steam")
+    await js("__t.click('#fs-sheet-body button', 'Add to Steam')")
+    await until("__t.sheetText().toLowerCase().includes('ready to play')", "Wizard found step opens for tracked AppImage")
+    await js("document.querySelector('#fs-sheet-body details.st-advanced')?.setAttribute('open', 'open')")
+    expect("move the appimage" not in await sheet_text(), "Tracked AppImage hides Move to ~/AppImages")
+    await close()
+
+    # 3c. Remove tracked AppImage with .prev + Trash -> Undo restores BOTH files.
+    app_mains = list((home / "AppImages").glob("*.AppImage"))
+    expect(len(app_mains) == 1, "Exactly one AppImage in ~/AppImages before Remove")
+    app_main = app_mains[0]
+    app_prev = app_main.with_name(app_main.name + ".prev")
+    expect(app_main.exists() and app_prev.exists(), "Main AppImage and .prev both exist before Remove")
+    await js("__t.click('#lib-apps .app-row', 'demo')")
+    await until("__t.sheetText().toLowerCase().includes('remove')", "Tracked app sheet shows Remove")
+    await js("__t.click('#fs-sheet-body button', 'Remove')")
+    await until("__t.sheetText().toLowerCase().includes('move the app')", "Remove confirm opens")
+    await js("(() => { const b = document.querySelector('#fs-sheet-body input[type=checkbox]'); b.checked = true; b.dispatchEvent(new Event('change')); })()")
+    await js("__t.click('#fs-sheet-body button', 'Remove app')")
+    await until("Boolean(document.querySelector('.toast .toast-btn'))", "Undo toast appears after app remove")
+    toast_txt = await js("document.querySelector('.toast .toast-text')?.textContent.toLowerCase() || ''")
+    expect("removed" in toast_txt and "trash" in toast_txt, "Remove undo toast uses honest wording")
+    expect(not app_main.exists() and not app_prev.exists(), "Main AppImage and .prev both moved to Trash")
+    await js("document.querySelector('.toast .toast-btn').click()")
+    await until("!document.querySelector('.toast')", "App remove Undo toast closes")
+    expect(app_main.exists() and app_prev.exists(), "Undo restored both main AppImage and .prev")
+
     # 4. From Flathub: search -> install -> Add to Steam OFF by default -> Done.
     await js("document.getElementById('home-add').click()")
     await asyncio.sleep(0.3)
@@ -781,11 +832,20 @@ async def check_9d(js: Any, shot: Any, tab: Any, forge: Any, fake_fp: Any) -> No
     await until("!__t.sheet()", "flatpakdone closes into Apps")
     await until("document.getElementById('lib-apps').innerText.toLowerCase().includes('mgba')", "mGBA listed in user Flatpaks")
 
-    # 5. Flatpak sheet: Folder access grant/revoke + Uninstall dry-run preview.
+    # 5. Flatpak sheet: Folder access blocks Home root, allows drive root, grants/revokes + Uninstall preview.
     await js("__t.click('#lib-apps .app-row', 'mgba')")
     await until("__t.sheetText().toLowerCase().includes('folder access')", "Flatpak sheet opens")
     await js("__t.click('#fs-sheet-body button', 'Grant folder access')")
     await until("__t.sheetText().toLowerCase().includes('downloads')", "Grant folder picker loads")
+    expect(await js("Array.from(document.querySelectorAll('#fs-sheet-body button')).find(b => b.textContent.trim() === 'Grant access')?.disabled === true"), "Grant access disabled at Home root")
+    await js("(() => { const s = document.querySelector('#fs-sheet-body select.select'); s.value = 'sd-card'; s.dispatchEvent(new Event('change')); })()")
+    await until("Array.from(document.querySelectorAll('#fs-sheet-body button')).find(b => b.textContent.trim() === 'Grant access')?.disabled === false", "Grant access enabled at drive top folder")
+    await js("__t.click('#fs-sheet-body button', 'Grant access')")
+    await until("Boolean(document.querySelector('#fs-sheet-body .grant-row button'))", "Drive top folder grant shown in overrides")
+    await js("__t.click('#fs-sheet-body .grant-row button', 'Revoke')")
+    await until("__t.sheetText().toLowerCase().includes('no extra folder grants')", "Revoke removed drive grant")
+    await js("__t.click('#fs-sheet-body button', 'Grant folder access')")
+    await until("__t.sheetText().toLowerCase().includes('downloads')", "Grant folder picker reloads")
     await js("__t.click('#fs-sheet-body .dl-folder', 'Downloads')")
     await asyncio.sleep(0.2)
     await js("__t.click('#fs-sheet-body button', 'Grant access')")
@@ -809,6 +869,32 @@ async def check_9d(js: Any, shot: Any, tab: Any, forge: Any, fake_fp: Any) -> No
     await until("__t.sheetText().toLowerCase().includes('install flatpak file')", "Files -> Install Flatpak wizard")
     expect(await on_top("#fs-sheet-body"), "Flatpak local wizard on top")
     await close()
+
+    # 7. Port install with Steam off offers "Keep in Apps only" + Try again (no game picker).
+    await tab("home", 0.3)
+    games.steam_down = True
+    try:
+        await js("document.getElementById('home-add').click()")
+        await asyncio.sleep(0.3)
+        await js("__t.click('#fs-sheet-body .opt-card', 'From a link')")
+        await until("__t.sheetText().toLowerCase().includes('check link')", "Port applink view")
+        await js("(() => { const i = document.querySelector('#fs-sheet-body input[type=url]'); i.value = 'https://github.com/o/port'; })()")
+        await js("__t.click('#fs-sheet-body button', 'Check link')")
+        await until("__t.sheetText().toLowerCase().includes('portgame-linux-x86_64.zip')", "Port archive resolved")
+        kicker = await js("document.querySelector('#fs-sheet-body .card-kicker')?.textContent.trim()")
+        expect(kicker == "v1.0.0", f"release header avoids duplicate tag when name === tag ({kicker!r})")
+        await js("__t.click('#fs-sheet-body button', 'Install')")
+        await until("__t.sheetText().toLowerCase().includes('keep in apps only')", "Port with Steam off offers Keep in Apps only", 15)
+        stxt = await sheet_text()
+        expect("was installed and saved in apps" in stxt and "try again" in stxt and "pick something else" not in stxt, "Port Steam-off explains install succeeded without game picker")
+        expect(words_ok(await main_text()), "port Steam-off: clean wording")
+        await js("__t.click('#fs-sheet-body button', 'Keep in Apps only')")
+        await until("__t.sheetText().toLowerCase().includes('add to steam')", "Keep in Apps only opens appdone")
+        await js("__t.click('#fs-sheet-body button', 'Done')")
+        await until("!__t.sheet()", "Port appdone closes into Apps")
+        await until("document.getElementById('lib-apps').innerText.toLowerCase().includes('port')", "Port listed in Apps")
+    finally:
+        games.steam_down = False
 
 
 if __name__ == "__main__":
