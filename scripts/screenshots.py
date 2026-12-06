@@ -6,7 +6,7 @@ Deck-like sensor fixture from the tests (values animated) and a fake input
 device, then drives headless Chromium over the DevTools protocol at phone size.
 
 Usage: ``.venv/bin/python scripts/screenshots.py`` (needs ``chromium`` on PATH).
-Writes ``assets/screenshots/{status,files,monitor,input}.png``.
+Writes ``assets/screenshots/{status,add,files,monitor,input}.png``.
 
 ``--check DIR`` writes the README shots into DIR instead and then walks the
 Phase 8a paths (hidden and protected folders, Delete → Trash → Undo,
@@ -382,6 +382,14 @@ async def main() -> int:
             await cmd("Page.navigate", url=f"http://127.0.0.1:{PORT}/pair?t={settings.token}")
             await asyncio.sleep(1.5)
             await shot("status")
+            await cmd("Runtime.evaluate", expression="document.getElementById('home-add').click()")
+            await asyncio.sleep(0.5)
+            await shot("add")
+            await cmd(
+                "Runtime.evaluate",
+                expression="Array.from(document.querySelectorAll('.sheet button')).find((b) => b.textContent.trim() === 'Close').click()",
+            )
+            await asyncio.sleep(0.4)
             await tab("files", 0.6)
             await cmd("Runtime.evaluate", expression="document.querySelector('#fs-list .fs-row-main').click()")  # Downloads
             await asyncio.sleep(0.6)

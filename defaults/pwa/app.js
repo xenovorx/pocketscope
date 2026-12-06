@@ -4752,7 +4752,8 @@
     const idle = fans.length - live.length;
     const stalled = live.some((f) => f.stalled);
     card.sub.className = stalled ? "mon-sub err" : "mon-sub ok";
-    card.sub.textContent = stalled ? "Stall detected" : `${live.length} spinning`;
+    const spinning = live.filter((f) => f.rpm > 0).length;
+    card.sub.textContent = stalled ? "Stall detected" : spinning ? `${spinning} spinning` : "Stopped (idle)";
     const rows = live.map((f) =>
       rowLine(`${f.label} · ${f.chip}`, f.stalled ? "0 RPM · stopped" : `${f.rpm} RPM`, f.stalled ? "err" : "")
     );

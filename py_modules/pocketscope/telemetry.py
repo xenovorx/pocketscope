@@ -25,6 +25,12 @@ _CPU_TEMP_CHIPS = ("coretemp", "k10temp", "zenpower")
 _CPU_TEMP_LABELS = ("package id 0", "tctl", "tdie", "tccd1")
 _GPU_HWMON_NAMES = ("amdgpu", "nouveau", "i915", "xe")
 _IGNORED_FAN_CHIPS = set(_GPU_HWMON_NAMES)
+# Motherboard Super-I/O chips: their fan headers may be empty (constant 0 RPM),
+# so FanWatch decides "connected" and "stalled". Every other fan chip (a
+# handheld's or laptop's embedded controller, e.g. the Steam Deck's
+# steamdeck_hwmon / jupiter) drives a real fan that may stop at idle on purpose:
+# always connected, never a stall.
+_HEADER_FAN_CHIP = re.compile(r"^(nct\d|it8\d|f71|f81|w83|sch5|asb100)")
 _NVIDIA_QUERY = "name,temperature.gpu,utilization.gpu,memory.used,memory.total,fan.speed,power.draw"
 _NVIDIA_FIELDS = ("name", "temp_c", "util", "vram_used_mib", "vram_total_mib", "fan_percent", "power_w")
 
@@ -495,14 +501,18 @@ class TelemetryCollector:
             for idx, path in sorted(chip.fans.items(), key=lambda kv: int(kv[0])):
                 rpm = _read_int(path)
                 fan_id = f"{chip.name}:{chip.path.name}:fan{idx}"
-                stalled = self.fans.update(fan_id, rpm)
+                if _HEADER_FAN_CHIP.match(chip.name):
+                    stalled = self.fans.update(fan_id, rpm)
+                    connected = self.fans.seen(fan_id)
+                else:
+                    stalled, connected = False, True
                 fans.append(
                     {
                         "id": fan_id,
                         "label": chip.fan_labels.get(idx, f"Fan {idx}"),
                         "chip": chip.name,
                         "rpm": rpm,
-                        "connected": self.fans.seen(fan_id),
+                        "connected": connected,
                         "stalled": stalled,
                     }
                 )

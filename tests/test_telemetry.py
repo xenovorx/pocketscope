@@ -242,6 +242,25 @@ class TestCollectorFixtures(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(frame2["alerts"]), 1)
         self.assertIn("Fan 2", frame2["alerts"][0]["text"])
 
+    async def test_handheld_fan_stopping_at_idle_is_not_a_stall(self) -> None:
+        """Steam Deck OLED: steamdeck_hwmon's fan stops at idle (0 RPM)."""
+        proc, sysr = build_amd_handheld(self.base)
+        deck = sysr / "class" / "hwmon" / "hwmon1"
+        _w(deck / "name", "steamdeck_hwmon")
+        _w(deck / "fan1_input", "0")
+        _w(deck / "fan1_label", "System Fan")
+        col = TelemetryCollector(proc_root=proc, sys_root=sysr, detect_nvidia=False)
+        frame = await col.sample()
+        fan = frame["fans"][0]
+        self.assertTrue(fan["connected"])  # shown, not counted as an empty header
+        self.assertFalse(fan["stalled"])
+        _w(deck / "fan1_input", "3200")
+        await col.sample()
+        _w(deck / "fan1_input", "0")
+        frame = await col.sample()
+        self.assertFalse(frame["fans"][0]["stalled"])
+        self.assertFalse(any("stopped" in a["text"] for a in frame["alerts"]))
+
     async def test_amd_handheld(self) -> None:
         proc, sysr = build_amd_handheld(self.base)
         col = TelemetryCollector(proc_root=proc, sys_root=sysr, detect_nvidia=False)
