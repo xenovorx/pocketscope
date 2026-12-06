@@ -3669,6 +3669,7 @@
         if (d.compat_tool && d.has_prefix) {
           adv.appendChild(button("Run a patch or redistributable…", "btn-secondary", () => openRunInPrefixPicker(d)));
         }
+        adv.appendChild(button("Launch options…", "btn-secondary", () => openLaunchOptionsForGame(g.appid, name)));
         adv.appendChild(button("Remove from Steam", "btn-danger", () => openRemoveSheet({ ...d, name })));
         adv.hidden = false;
       })();
@@ -4953,16 +4954,18 @@
 
   async function sendClipboard(paste) {
     const text = inText.value;
-    if (!text) return;
+    if (!text) return false;
     showInError("");
     setTextBusy(true);
     inStatus.textContent = paste ? "Pasting…" : "Copying…";
     try {
       const res = await postInput("/api/input/clipboard", { text, paste });
       inStatus.textContent = `${res.pasted ? "Pasted" : "Copied to console"} (${res.method})`;
+      return true;
     } catch (err) {
       inStatus.textContent = "";
       showInError(err.message);
+      return false;
     } finally {
       setTextBusy(false);
     }
@@ -5007,6 +5010,603 @@
     inFkeys.hidden = !inFkeys.hidden;
     inFkeysToggle.textContent = inFkeys.hidden ? "F1–F12 ▾" : "F1–F12 ▴";
   });
+
+  // Launch Options composer + Steam direct editor -------------------------
+  const inLoCard = document.getElementById("in-lo-card");
+  const inLoStatus = document.getElementById("in-lo-status");
+  const inLoModeBtns = Array.from(document.querySelectorAll("[data-lo-mode]"));
+  const inLoGameRow = document.getElementById("in-lo-game-row");
+  const inLoPickBtn = document.getElementById("in-lo-pick");
+  const inLoPickName = document.getElementById("in-lo-pick-name");
+  const inLoGameMeta = document.getElementById("in-lo-game-meta");
+  const inLoInput = document.getElementById("in-lo-input");
+  const inLoWarn = document.getElementById("in-lo-warn");
+  const inLoWarnText = document.getElementById("in-lo-warn-text");
+  const inLoFixBtn = document.getElementById("in-lo-fix");
+  const inLoChips = document.getElementById("in-lo-chips");
+  const inLoDllRow = document.getElementById("in-lo-dll-row");
+  const inLoDllInput = document.getElementById("in-lo-dll-input");
+  const inLoDllAdd = document.getElementById("in-lo-dll-add");
+  const inLoSaveToggle = document.getElementById("in-lo-save-toggle");
+  const inLoSaveRow = document.getElementById("in-lo-save-row");
+  const inLoSaveLabel = document.getElementById("in-lo-save-label");
+  const inLoSaveBtn = document.getElementById("in-lo-save-btn");
+  const inLoSaved = document.getElementById("in-lo-saved");
+  const inLoSteamActions = document.getElementById("in-lo-steam-actions");
+  const inLoApplySteam = document.getElementById("in-lo-apply-steam");
+  const inLoClearSteam = document.getElementById("in-lo-clear-steam");
+  const inLoTextActions = document.getElementById("in-lo-text-actions");
+  const inLoInsertPaste = document.getElementById("in-lo-insert-paste");
+  const inLoInsertText = document.getElementById("in-lo-insert-text");
+  const inLoClearText = document.getElementById("in-lo-clear-text");
+
+  const LO_ENV_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+  const LO_DLL_SAFE_RE = /^[A-Za-z0-9_.-]+(?:=[nb,]+)?$/;
+
+  function tokenizeLaunchOptions(str) {
+    const out = [];
+    let cur = "";
+    let quote = "";
+    let inTok = false;
+    const s = String(str || "");
+    for (let i = 0; i < s.length; i += 1) {
+      const ch = s[i];
+      if (quote) {
+        cur += ch;
+        if (ch === "\\" && quote === '"' && i + 1 < s.length) {
+          i += 1;
+          cur += s[i];
+        } else if (ch === quote) {
+          quote = "";
+        }
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+        cur += ch;
+        inTok = true;
+      } else if (/\s/.test(ch)) {
+        if (inTok) {
+          out.push(cur);
+          cur = "";
+          inTok = false;
+        }
+      } else {
+        cur += ch;
+        inTok = true;
+      }
+    }
+    if (inTok) out.push(cur);
+    return out;
+  }
+
+  function stripOuterQuotes(v) {
+    if (v.length >= 2 && ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'")))) {
+      const inner = v.slice(1, -1);
+      return v.startsWith('"') ? inner.replace(/\\"/g, '"') : inner;
+    }
+    return v;
+  }
+
+  function splitEnvToken(tok) {
+    const eq = tok.indexOf("=");
+    if (eq <= 0) return null;
+    const key = tok.slice(0, eq);
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) return null;
+    return { key, rawVal: stripOuterQuotes(tok.slice(eq + 1)) };
+  }
+
+  function formatEnvToken(key, rawVal) {
+    if (rawVal === "") return `${key}=""`;
+    if (key === "WINEDLLOVERRIDES" || /[\s;"'$\\`]/.test(rawVal)) {
+      return `${key}="${rawVal.replace(/"/g, '\\"')}"`;
+    }
+    return `${key}=${rawVal}`;
+  }
+
+  function parseLaunchOptions(str) {
+    const tokens = tokenizeLaunchOptions(str);
+    const idx = tokens.indexOf("%command%");
+    const envs = [];
+    const wrappers = [];
+    let after = [];
+    if (idx === -1) {
+      after = tokens;
+    } else {
+      for (const tok of tokens.slice(0, idx)) {
+        if (LO_ENV_RE.test(tok)) envs.push(tok);
+        else wrappers.push(tok);
+      }
+      after = tokens.slice(idx + 1);
+    }
+    return { envs, wrappers, after, bareLeading: idx === 0 };
+  }
+
+  function buildLaunchOptions(parsed) {
+    const envs = parsed.envs || [];
+    const wrappers = parsed.wrappers || [];
+    const after = parsed.after || [];
+    if (envs.length || wrappers.length) {
+      return [...envs, ...wrappers, "%command%", ...after].join(" ");
+    }
+    return after.join(" ");
+  }
+
+  function getDllOverrides(parsed) {
+    const idx = parsed.envs.findIndex((t) => t.startsWith("WINEDLLOVERRIDES="));
+    if (idx === -1) return [];
+    const kv = splitEnvToken(parsed.envs[idx]);
+    if (!kv || !kv.rawVal) return [];
+    return kv.rawVal.split(";").map((x) => x.trim()).filter(Boolean);
+  }
+
+  function setDllOverrides(parsed, entries) {
+    const envs = parsed.envs.filter((t) => !t.startsWith("WINEDLLOVERRIDES="));
+    const clean = [];
+    const seen = new Set();
+    for (const e of entries) {
+      const k = e.toLowerCase();
+      if (!e || seen.has(k)) continue;
+      seen.add(k);
+      clean.push(e);
+    }
+    if (clean.length) envs.push(formatEnvToken("WINEDLLOVERRIDES", clean.join(";")));
+    return { ...parsed, envs };
+  }
+
+  function toggleDllOverride(str, entry) {
+    const p = parseLaunchOptions(str);
+    const entries = getDllOverrides(p);
+    const target = entry.toLowerCase();
+    const has = entries.some((x) => x.toLowerCase() === target);
+    const next = has ? entries.filter((x) => x.toLowerCase() !== target) : [...entries, entry];
+    return buildLaunchOptions(setDllOverrides(p, next));
+  }
+
+  function hasEnvOption(parsed, key, val) {
+    const tok = parsed.envs.find((t) => t.startsWith(`${key}=`));
+    if (!tok) return false;
+    const kv = splitEnvToken(tok);
+    return Boolean(kv && kv.rawVal === val);
+  }
+
+  function toggleEnvOption(str, key, val) {
+    const p = parseLaunchOptions(str);
+    const active = hasEnvOption(p, key, val);
+    const envs = p.envs.filter((t) => !t.startsWith(`${key}=`));
+    if (!active) envs.push(formatEnvToken(key, val));
+    return buildLaunchOptions({ ...p, envs });
+  }
+
+  function toggleWrapperOption(str, wrapper) {
+    const p = parseLaunchOptions(str);
+    const has = p.wrappers.includes(wrapper);
+    const wrappers = has ? p.wrappers.filter((w) => w !== wrapper) : [...p.wrappers, wrapper];
+    return buildLaunchOptions({ ...p, wrappers });
+  }
+
+  function mergeLaunchOptions(currentStr, presetStr) {
+    if (!currentStr.trim()) return presetStr.trim();
+    const cur = parseLaunchOptions(currentStr);
+    const pre = parseLaunchOptions(presetStr);
+    let next = {
+      envs: [...cur.envs],
+      wrappers: [...cur.wrappers],
+      after: [...cur.after],
+    };
+    for (const tok of pre.envs) {
+      const kv = splitEnvToken(tok);
+      if (!kv) continue;
+      if (kv.key === "WINEDLLOVERRIDES") {
+        const merged = [...getDllOverrides(next), ...kv.rawVal.split(";").map((x) => x.trim()).filter(Boolean)];
+        next = setDllOverrides(next, merged);
+      } else {
+        next.envs = next.envs.filter((t) => !t.startsWith(`${kv.key}=`));
+        next.envs.push(tok);
+      }
+    }
+    for (const w of pre.wrappers) {
+      if (!next.wrappers.includes(w)) next.wrappers.push(w);
+    }
+    for (const a of pre.after) {
+      if (!next.after.includes(a)) next.after.push(a);
+    }
+    return buildLaunchOptions(next);
+  }
+
+  function fixBareCommand(str) {
+    const t = String(str || "").trim();
+    if (t === "%command%") return "";
+    return t.replace(/^%command%\s+/, "");
+  }
+
+  const LO_CHIPS = [
+    { id: "bepinex-proton", label: "BepInEx (Proton)", kind: "dll", value: "winhttp=n,b" },
+    { id: "bepinex-linux", label: "BepInEx (Linux)", kind: "wrapper", value: "./run_bepinex.sh" },
+    { id: "ld-preload", label: 'LD_PRELOAD=""', kind: "env", key: "LD_PRELOAD", value: "" },
+    { id: "mangohud", label: "MangoHud", kind: "wrapper", value: "mangohud" },
+    { id: "gamemode", label: "GameMode", kind: "wrapper", value: "gamemoderun" },
+    { id: "dxvk-hdr", label: "HDR (DXVK)", kind: "env", key: "DXVK_HDR", value: "1" },
+    { id: "nvapi", label: "NVAPI", kind: "env", key: "PROTON_ENABLE_NVAPI", value: "1" },
+    { id: "proton-log", label: "Proton Log", kind: "env", key: "PROTON_LOG", value: "1" },
+  ];
+
+  const loState = {
+    mode: "steam",
+    selectedApp: null,
+    presets: [],
+    presetsLoaded: false,
+    busy: false,
+  };
+
+  function isBareLeadingCommand(str) {
+    const t = String(str || "").trim();
+    return t === "%command%" || /^%command%\s/.test(t);
+  }
+
+  function loAppKindLabel(app) {
+    if (!app) return "";
+    const parts = [];
+    if (app.is_proton) parts.push(app.compat_tool_name || "Proton");
+    else parts.push("Native Linux");
+    parts.push(app.is_shortcut ? "Non-Steam" : "Steam game");
+    if (app.running) parts.push("Running");
+    return parts.join(" · ");
+  }
+
+  function renderLaunchChips() {
+    const parsed = parseLaunchOptions(inLoInput.value);
+    const dlls = getDllOverrides(parsed).map((x) => x.toLowerCase());
+    inLoChips.replaceChildren();
+    for (const c of LO_CHIPS) {
+      let active = false;
+      if (c.kind === "dll") active = dlls.includes(c.value.toLowerCase());
+      else if (c.kind === "env") active = hasEnvOption(parsed, c.key, c.value);
+      else if (c.kind === "wrapper") active = parsed.wrappers.includes(c.value);
+      const b = button(c.label, "lo-chip", () => {
+        if (c.kind === "dll") inLoInput.value = toggleDllOverride(inLoInput.value, c.value);
+        else if (c.kind === "env") inLoInput.value = toggleEnvOption(inLoInput.value, c.key, c.value);
+        else if (c.kind === "wrapper") inLoInput.value = toggleWrapperOption(inLoInput.value, c.value);
+        syncLaunchOptionsUi();
+      });
+      b.dataset.loChip = c.id;
+      b.setAttribute("aria-pressed", active ? "true" : "false");
+      if (active) b.classList.add("active");
+      inLoChips.appendChild(b);
+    }
+    const dllBtn = button("+ DLL", "lo-chip", () => {
+      inLoDllRow.hidden = !inLoDllRow.hidden;
+      dllBtn.setAttribute("aria-pressed", inLoDllRow.hidden ? "false" : "true");
+      if (!inLoDllRow.hidden) inLoDllInput.focus();
+    });
+    dllBtn.dataset.loChip = "add-dll";
+    dllBtn.setAttribute("aria-pressed", inLoDllRow.hidden ? "false" : "true");
+    inLoChips.appendChild(dllBtn);
+  }
+
+  function renderSavedPresets() {
+    inLoSaved.replaceChildren();
+    for (const p of loState.presets) {
+      const pill = el("div", "lo-saved-pill");
+      const apply = el("button", "lo-saved-apply", p.label);
+      apply.type = "button";
+      apply.title = p.value;
+      apply.addEventListener("click", () => {
+        inLoInput.value = mergeLaunchOptions(inLoInput.value, p.value);
+        syncLaunchOptionsUi();
+      });
+      const del = el("button", "lo-saved-del", "×");
+      del.type = "button";
+      del.setAttribute("aria-label", `Delete preset ${p.label}`);
+      let armedTimer = null;
+      del.addEventListener("click", async () => {
+        if (!armedTimer) {
+          del.textContent = "Remove?";
+          del.classList.add("armed");
+          armedTimer = window.setTimeout(() => {
+            armedTimer = null;
+            del.textContent = "×";
+            del.classList.remove("armed");
+          }, 2500);
+          return;
+        }
+        window.clearTimeout(armedTimer);
+        armedTimer = null;
+        del.disabled = true;
+        try {
+          const res = await apiJson(`/api/launch-options/presets/${encodeURIComponent(p.id)}`, { method: "DELETE" });
+          loState.presets = res.presets || [];
+          renderSavedPresets();
+        } catch (err) {
+          showInError(err.message);
+          del.disabled = false;
+        }
+      });
+      pill.append(apply, del);
+      inLoSaved.appendChild(pill);
+    }
+  }
+
+  function syncLaunchOptionsUi() {
+    const val = inLoInput.value;
+    const bare = isBareLeadingCommand(val);
+    const parsed = parseLaunchOptions(val);
+    const protonLd =
+      loState.mode === "steam" &&
+      loState.selectedApp &&
+      loState.selectedApp.is_proton &&
+      hasEnvOption(parsed, "LD_PRELOAD", "");
+
+    if (bare) {
+      inLoWarn.hidden = false;
+      inLoWarn.className = "lo-warn lo-warn-err";
+      inLoWarnText.textContent = "Steam drops a leading %command% and treats flags as a command. Remove %command% when passing only game flags.";
+      inLoFixBtn.hidden = false;
+    } else if (protonLd) {
+      inLoWarn.hidden = false;
+      inLoWarn.className = "lo-warn";
+      inLoWarnText.textContent = 'Tip: LD_PRELOAD="" is usually only needed for native Linux games, not Proton.';
+      inLoFixBtn.hidden = true;
+    } else {
+      inLoWarn.hidden = true;
+      inLoWarnText.textContent = "";
+      inLoFixBtn.hidden = true;
+    }
+
+    inLoApplySteam.disabled = loState.busy || !loState.selectedApp || bare;
+    inLoInsertPaste.disabled = loState.busy || bare || !val.trim();
+    inLoInsertText.disabled = loState.busy || bare || !val.trim();
+    renderLaunchChips();
+  }
+
+  function setLaunchMode(mode) {
+    loState.mode = mode === "text" ? "text" : "steam";
+    for (const btn of inLoModeBtns) {
+      const on = btn.dataset.loMode === loState.mode;
+      btn.classList.toggle("active", on);
+      btn.setAttribute("aria-selected", on ? "true" : "false");
+    }
+    inLoGameRow.hidden = loState.mode !== "steam";
+    inLoSteamActions.hidden = loState.mode !== "steam";
+    inLoTextActions.hidden = loState.mode !== "text";
+    syncLaunchOptionsUi();
+  }
+
+  for (const btn of inLoModeBtns) {
+    btn.addEventListener("click", () => setLaunchMode(btn.dataset.loMode));
+  }
+
+  inLoInput.addEventListener("input", () => {
+    inLoStatus.textContent = "";
+    syncLaunchOptionsUi();
+  });
+
+  inLoFixBtn.addEventListener("click", () => {
+    inLoInput.value = fixBareCommand(inLoInput.value);
+    syncLaunchOptionsUi();
+  });
+
+  function addCustomDll() {
+    const raw = inLoDllInput.value.trim();
+    if (!raw) return;
+    if (!LO_DLL_SAFE_RE.test(raw)) {
+      showInError("DLL name may only contain letters, numbers, dots, dashes, underscores, or =n,b");
+      return;
+    }
+    showInError("");
+    const entry = raw.includes("=") ? raw : `${raw}=n,b`;
+    const parsed = parseLaunchOptions(inLoInput.value);
+    const existing = getDllOverrides(parsed);
+    const stem = entry.split("=")[0].toLowerCase();
+    const filtered = existing.filter((x) => x.split("=")[0].toLowerCase() !== stem);
+    filtered.push(entry);
+    inLoInput.value = buildLaunchOptions(setDllOverrides(parsed, filtered));
+    inLoDllInput.value = "";
+    inLoDllRow.hidden = true;
+    syncLaunchOptionsUi();
+  }
+
+  inLoDllAdd.addEventListener("click", addCustomDll);
+  inLoDllInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      addCustomDll();
+    }
+  });
+
+  inLoSaveToggle.addEventListener("click", () => {
+    inLoSaveRow.hidden = !inLoSaveRow.hidden;
+    if (!inLoSaveRow.hidden) inLoSaveLabel.focus();
+  });
+
+  async function saveCurrentPreset() {
+    const label = inLoSaveLabel.value.trim();
+    const value = inLoInput.value.trim();
+    if (!label) {
+      showInError("Enter a name for the preset");
+      inLoSaveLabel.focus();
+      return;
+    }
+    if (!value) {
+      showInError("Enter launch options before saving a preset");
+      inLoInput.focus();
+      return;
+    }
+    showInError("");
+    inLoSaveBtn.disabled = true;
+    try {
+      const res = await postJson("/api/launch-options/presets", { label, value });
+      loState.presets = res.presets || [];
+      inLoSaveLabel.value = "";
+      inLoSaveRow.hidden = true;
+      renderSavedPresets();
+      inLoStatus.textContent = "Preset saved";
+    } catch (err) {
+      showInError(err.message);
+    } finally {
+      inLoSaveBtn.disabled = false;
+    }
+  }
+
+  inLoSaveBtn.addEventListener("click", () => void saveCurrentPreset());
+  inLoSaveLabel.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      void saveCurrentPreset();
+    }
+  });
+
+  async function loadLaunchPresets(force = false) {
+    if (loState.presetsLoaded && !force) return;
+    try {
+      const res = await apiJson("/api/launch-options/presets");
+      loState.presets = res.presets || [];
+      loState.presetsLoaded = true;
+      renderSavedPresets();
+    } catch {
+      // Non-fatal if server doesn't have presets yet.
+    }
+  }
+
+  async function selectLaunchGame(appid, fallbackName = "") {
+    showInError("");
+    inLoStatus.textContent = "Loading…";
+    if (fallbackName) inLoPickName.textContent = fallbackName;
+    try {
+      const res = await apiJson(`/api/steam/apps/${encodeURIComponent(appid)}/launch-options`);
+      const app = res.app;
+      loState.selectedApp = app;
+      inLoPickName.textContent = app.name || fallbackName || `App ${appid}`;
+      inLoGameMeta.textContent = loAppKindLabel(app);
+      inLoGameMeta.hidden = false;
+      inLoInput.value = app.launch_options || "";
+      inLoStatus.textContent = app.running ? "Game is running (takes effect next launch)" : "Loaded";
+    } catch (err) {
+      inLoStatus.textContent = "";
+      showInError(steamDownText(err));
+    }
+    syncLaunchOptionsUi();
+  }
+
+  function openLaunchGamePicker() {
+    openSheet("Pick a Steam game", (body) => {
+      const alive = sheetGuard();
+      const search = textInput("Search installed games…", "search");
+      const status = note("Loading games from Steam…");
+      const list = el("div", "dl-picker-list lo-picker-list");
+      let apps = [];
+
+      const draw = () => {
+        const q = search.value.trim().toLowerCase();
+        const filtered = q ? apps.filter((a) => (a.name || "").toLowerCase().includes(q)) : apps;
+        list.replaceChildren();
+        if (!filtered.length) {
+          list.appendChild(note(q ? "No matching installed games." : "No installed Steam games or shortcuts found."));
+          return;
+        }
+        for (const a of filtered) {
+          const row = el("button", "app-row");
+          row.type = "button";
+          const main = el("div", "app-row-main");
+          main.appendChild(el("div", "app-row-title", a.name || `App ${a.appid}`));
+          main.appendChild(el("div", "app-row-sub", a.is_shortcut ? "Non-Steam shortcut" : "Steam game"));
+          row.appendChild(main);
+          if (loState.selectedApp && loState.selectedApp.appid === a.appid) {
+            row.appendChild(el("span", "app-pill app-pill-update", "Selected"));
+          }
+          row.addEventListener("click", () => {
+            closeSheet();
+            void selectLaunchGame(a.appid, a.name || "");
+          });
+          list.appendChild(row);
+        }
+      };
+
+      search.addEventListener("input", draw);
+      body.append(search, status, list);
+
+      void (async () => {
+        try {
+          const res = await apiJson("/api/steam/apps");
+          if (!alive()) return;
+          apps = res.apps || [];
+          status.textContent = `${apps.length} installed`;
+          draw();
+          search.focus();
+        } catch (err) {
+          if (!alive()) return;
+          setNote(status, steamDownText(err), true);
+        }
+      })();
+    });
+  }
+
+  inLoPickBtn.addEventListener("click", openLaunchGamePicker);
+
+  inLoApplySteam.addEventListener("click", async () => {
+    if (!loState.selectedApp) return;
+    showInError("");
+    loState.busy = true;
+    inLoStatus.textContent = "Saving…";
+    syncLaunchOptionsUi();
+    try {
+      const res = await postJson(
+        `/api/steam/apps/${encodeURIComponent(loState.selectedApp.appid)}/launch-options`,
+        { launch_options: inLoInput.value }
+      );
+      if (res.app) {
+        loState.selectedApp = res.app;
+        inLoInput.value = res.app.launch_options || "";
+        inLoGameMeta.textContent = loAppKindLabel(res.app);
+      }
+      inLoStatus.textContent = res.app && res.app.running ? "Saved (takes effect next launch)" : "Saved to Steam";
+    } catch (err) {
+      inLoStatus.textContent = "";
+      showInError(steamDownText(err));
+    } finally {
+      loState.busy = false;
+      syncLaunchOptionsUi();
+    }
+  });
+
+  inLoClearSteam.addEventListener("click", () => {
+    inLoInput.value = "";
+    inLoStatus.textContent = loState.selectedApp ? "Cleared — tap Save to Steam to apply" : "";
+    syncLaunchOptionsUi();
+  });
+
+  inLoClearText.addEventListener("click", () => {
+    inLoInput.value = "";
+    inLoStatus.textContent = "";
+    syncLaunchOptionsUi();
+  });
+
+  inLoInsertText.addEventListener("click", () => {
+    const val = inLoInput.value.trim();
+    if (!val || isBareLeadingCommand(val)) return;
+    inText.value = val;
+    inLoStatus.textContent = "Placed in Text box";
+    inText.focus();
+    inText.scrollIntoView({ behavior: "smooth", block: "center" });
+  });
+
+  inLoInsertPaste.addEventListener("click", async () => {
+    const val = inLoInput.value.trim();
+    if (!val || isBareLeadingCommand(val)) return;
+    inText.value = val;
+    const ok = await sendClipboard(true);
+    inLoStatus.textContent = ok ? "Pasted" : "";
+  });
+
+  function openLaunchOptionsForGame(appid, name = "") {
+    closeSheet();
+    if (jobsState.open) closeJobs();
+    selectTab("input");
+    setLaunchMode("steam");
+    void loadLaunchPresets(false);
+    void selectLaunchGame(appid, name);
+    inLoCard.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  syncLaunchOptionsUi();
 
   // Trackpad -----------------------------------------------------------
   const SENS_KEY = "pocketscope.trackpadSpeed";
@@ -5135,7 +5735,10 @@
     }
     if (name === "home") void loadLibrary(false);
     updateMonitorSubscription();
-    if (name === "input" && !inStatusLoaded) void loadInputStatus();
+    if (name === "input") {
+      if (!inStatusLoaded) void loadInputStatus();
+      void loadLaunchPresets(false);
+    }
   }
 
   for (const btn of tabs) {

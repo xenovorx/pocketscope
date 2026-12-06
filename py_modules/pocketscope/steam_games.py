@@ -43,6 +43,7 @@ from typing import Any
 from .downloads import game_running
 from .files import FileError, FileManager
 from .jobs import ACTIVE_STATUSES, JobContext, JobManager
+from .launch_options import validate_launch_options
 from .steam_cef import SteamCef, SteamError
 
 SHORTCUT_APP_TYPE = 1073741824
@@ -416,6 +417,7 @@ const A = SteamClient.Apps;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const overview = (id) => { try { return appStore.GetAppOverviewByAppID(id) || null; } catch (e) { return null; } };
 const isShortcut = (o) => !!o && o.app_type === 1073741824;
+const isEditableApp = (o) => !!o && (o.app_type === 1 || o.app_type === 2 || o.app_type === 1073741824);
 const details = (id, ms = 4000) => new Promise((res) => {
   let reg = null, done = false, t = null;
   const finish = (v) => {
@@ -436,7 +438,7 @@ const info = (id, d, o) => ({
   name: (d && d.strDisplayName) || (o && o.display_name) || '',
   exe: d ? d.strShortcutExe : null,
   start_dir: d ? d.strShortcutStartDir : null,
-  launch_options: d ? d.strShortcutLaunchOptions : null,
+  launch_options: d ? (d.strShortcutLaunchOptions || d.strLaunchOptions || '') : null,
   compat_tool: d ? d.strCompatToolName : null,
   compat_tool_name: d ? d.strCompatToolDisplayName : null,
 });
@@ -564,6 +566,56 @@ _JS_ICON = r"""
 needShortcut(ARGS.appid);
 await A.SetShortcutIcon(ARGS.appid, ARGS.path);
 return true;
+"""
+
+_JS_LIST_APPS = r"""
+const out = [];
+for (const [id, o] of appStore.m_mapApps) {
+  if (o && o.installed && isEditableApp(o)) {
+    out.push({
+      appid: id,
+      name: o.display_name || '',
+      app_type: o.app_type,
+      is_shortcut: isShortcut(o),
+      last_played: o.rt_last_time_played || 0,
+    });
+  }
+}
+return out;
+"""
+
+_JS_GET_LAUNCH_OPTIONS = r"""
+const o = overview(ARGS.appid);
+if (!isEditableApp(o)) throw new Error('App not found: ' + ARGS.appid);
+const d = await details(ARGS.appid);
+return {
+  appid: ARGS.appid,
+  name: (d && d.strDisplayName) || o.display_name || '',
+  app_type: o.app_type,
+  is_shortcut: isShortcut(o),
+  installed: !!o.installed,
+  launch_options: (d && (d.strLaunchOptions || d.strShortcutLaunchOptions)) || '',
+  compat_tool: (d && d.strCompatToolName) || '',
+  compat_tool_name: (d && d.strCompatToolDisplayName) || '',
+};
+"""
+
+_JS_SET_LAUNCH_OPTIONS = r"""
+const o = overview(ARGS.appid);
+if (!isEditableApp(o)) throw new Error('App not found: ' + ARGS.appid);
+A.SetAppLaunchOptions(ARGS.appid, ARGS.launch_options || '');
+await sleep(250);
+const d = await details(ARGS.appid);
+return {
+  appid: ARGS.appid,
+  name: (d && d.strDisplayName) || o.display_name || '',
+  app_type: o.app_type,
+  is_shortcut: isShortcut(o),
+  installed: !!o.installed,
+  launch_options: (d && (d.strLaunchOptions || d.strShortcutLaunchOptions)) || '',
+  compat_tool: (d && d.strCompatToolName) || '',
+  compat_tool_name: (d && d.strCompatToolDisplayName) || '',
+};
 """
 
 
@@ -1469,13 +1521,10 @@ class SteamGames:
         path = Path(str(exe or ""))
         if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
             raise FileError(400, "Program not found")
-        opts = str(launch_options or "").strip()
-        if re.search(r"[\x00-\x1f\x7f]", opts) or len(opts) > 1024:
-            raise FileError(400, "Invalid launch options")
-        if opts.startswith("%command%"):
-            # Steam drops a leading %command% and runs the rest as a shell
-            # command (see Lessons and Gotchas): never send one.
-            raise FileError(400, "Launch options must not start with %command%")
+        try:
+            opts = validate_launch_options(launch_options)
+        except ValueError as exc:
+            raise FileError(400, str(exc)) from exc
         async with self._lock:
             info = await self._js(
                 _JS_ADD,
@@ -1492,3 +1541,59 @@ class SteamGames:
         info["start_dir"] = _unquote(info.get("start_dir"))
         info["kind"] = "linux"
         return info
+
+    # ------------------------------------------------ launch options (Steam + shortcuts)
+
+    def _is_proton_app(self, appid: int, compat_tool: str) -> bool:
+        if compat_tool.startswith("steamlinuxruntime"):
+            return False
+        if compat_tool:
+            return True
+        return (self.compatdata(appid) / "pfx").exists()
+
+    async def list_installed_apps(self) -> list[dict[str, Any]]:
+        """List installed Steam games/apps and non-Steam shortcuts, newest played first."""
+        items = await self._js(_JS_LIST_APPS, timeout=8.0)
+        out = [dict(x) for x in items or [] if isinstance(x, dict)]
+        out.sort(key=lambda x: (-float(x.get("last_played") or 0), str(x.get("name") or "").lower()))
+        return out
+
+    async def get_launch_options(self, appid: Any) -> dict[str, Any]:
+        """Read current launch options and compat info for an installed Steam app or shortcut."""
+        appid = self._check_appid(appid)
+        try:
+            res = await self._js(_JS_GET_LAUNCH_OPTIONS, appid=appid)
+        except SteamError as exc:
+            if exc.status == 502 and "App not found" in exc.message:
+                raise FileError(404, "Game not found in Steam") from exc
+            raise
+        if not isinstance(res, dict):
+            raise FileError(502, "Unexpected Steam response")
+        res = dict(res)
+        res["is_proton"] = await asyncio.to_thread(self._is_proton_app, appid, str(res.get("compat_tool") or ""))
+        res["running"] = await asyncio.to_thread(app_running, appid, self.proc_dir)
+        return res
+
+    async def set_launch_options(self, appid: Any, launch_options: Any) -> dict[str, Any]:
+        """Validate and write launch options live via Steam CEF."""
+        appid = self._check_appid(appid)
+        try:
+            clean = validate_launch_options(launch_options)
+        except ValueError as exc:
+            raise FileError(400, str(exc)) from exc
+        async with self._lock:
+            if self._owning_job(appid) is not None:
+                raise FileError(409, "An installer or prefix run is currently using this game: finish or abort it first")
+            try:
+                res = await self._js(_JS_SET_LAUNCH_OPTIONS, appid=appid, launch_options=clean)
+            except SteamError as exc:
+                if exc.status == 502 and "App not found" in exc.message:
+                    raise FileError(404, "Game not found in Steam") from exc
+                raise
+        if not isinstance(res, dict):
+            raise FileError(502, "Unexpected Steam response")
+        res = dict(res)
+        res["is_proton"] = await asyncio.to_thread(self._is_proton_app, appid, str(res.get("compat_tool") or ""))
+        res["running"] = await asyncio.to_thread(app_running, appid, self.proc_dir)
+        self.logger.info("Updated launch options for Steam app %s", appid)
+        return {"ok": True, "app": res}

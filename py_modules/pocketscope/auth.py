@@ -18,6 +18,8 @@ from urllib.parse import urlparse
 
 from aiohttp import web
 
+from .launch_options import MAX_PRESETS, sanitize_presets, validate_preset_entry
+
 _PIN_RE = re.compile(r"^\d{4}$")
 _PBKDF2_ITERATIONS = 100_000
 
@@ -49,6 +51,7 @@ class SettingsStore:
             "throttle_limit_kbps": 5120,
             "show_hidden_files": False,
             "steamgriddb_api_key": "",
+            "launch_presets": [],
         }
 
     def load(self) -> dict[str, Any]:
@@ -236,6 +239,35 @@ class SettingsStore:
         self.data["signing_key"] = secrets.token_hex(32)
         self.save()
         return {"token": self.token, "token_epoch": self.token_epoch}
+
+    def launch_presets(self) -> list[dict[str, str]]:
+        """Return validated custom launch-option presets."""
+        return sanitize_presets(self.data.get("launch_presets", []))
+
+    def add_launch_preset(self, label: str, value: str) -> list[dict[str, str]]:
+        """Validate, append, and atomically persist a custom launch-option preset."""
+        presets = self.launch_presets()
+        if len(presets) >= MAX_PRESETS:
+            raise ValueError(f"You can save up to {MAX_PRESETS} launch option presets")
+        existing_ids = {p["id"] for p in presets}
+        entry = validate_preset_entry(label, value)
+        while entry["id"] in existing_ids:
+            entry = validate_preset_entry(label, value)
+        presets.append(entry)
+        self.data["launch_presets"] = presets
+        self.save()
+        return presets
+
+    def delete_launch_preset(self, preset_id: str) -> list[dict[str, str]]:
+        """Remove a saved launch-option preset by id."""
+        pid = str(preset_id or "").strip()
+        presets = self.launch_presets()
+        kept = [p for p in presets if p["id"] != pid]
+        if len(kept) == len(presets):
+            raise KeyError(pid)
+        self.data["launch_presets"] = kept
+        self.save()
+        return kept
 
 
 class SessionSigner:

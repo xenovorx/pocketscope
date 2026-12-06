@@ -54,7 +54,8 @@ from pocketscope.telemetry import TelemetryCollector, TelemetryHub  # noqa: E402
 from test_apps import FakeForge, fake_elf  # noqa: E402
 from test_flatpaks import FakeFlatpak  # noqa: E402
 from test_input import FakeUInput, fast_input  # noqa: E402
-from test_steam_games import STEAMID, FakeProc, FakeSteam, write  # noqa: E402
+from test_launch_options import FakeLaunchSteam  # noqa: E402
+from test_steam_games import STEAMID, FakeProc, write  # noqa: E402
 from test_telemetry import _w, build_amd_handheld  # noqa: E402
 
 PORT = 18797
@@ -139,13 +140,36 @@ class DemoSgdb:
         return solid_png(20, 30, (60, 50, 200) if "-1." not in url else (180, 90, 30)), "png"
 
 
+class FakeClipboard:
+    """In-memory clipboard stub so headless UI checks never touch Steam CEF or host clipboard."""
+
+    def __init__(self) -> None:
+        self.copied: list[str] = []
+
+    def cli_tools(self) -> list[str]:
+        return []
+
+    async def set_text(self, text: str) -> dict[str, Any]:
+        self.copied.append(text)
+        return {"ok": True, "method": "fake"}
+
+
 def fake_steam(home: Path, base: Path, fm: FileManager, jobs: JobManager) -> sg.SteamGames:
     """SteamGames answered by the tests' FakeSteam; the installer 'runs' 3 s
     and leaves a game .exe in its prefix; portrait artwork lands in the grid
     folder like Steam's own."""
     steam_root = home / ".local/share/Steam"
     proc = FakeProc(base / "proc")
-    fake = FakeSteam(proc, steam_root)
+    fake = FakeLaunchSteam(proc, steam_root)
+    fake.add_steam_app(
+        367520,
+        "Hollow Knight",
+        app_type=1,
+        launch_options="",
+        compat_tool="proton_11",
+        compat_tool_name="Proton 11.0-3",
+        last_played=500,
+    )
     grid = steam_root / "userdata" / str(int(STEAMID) - sg.STEAMID64_BASE) / "config" / "grid"
 
     async def on_run(appid: int) -> None:
@@ -238,11 +262,12 @@ async def main() -> int:
         interval=0.25,
     )
     uinput = FakeUInput()
+    fake_clip = FakeClipboard()
     games = fake_steam(home, tmp, fm, jobs)
     sgdb = DemoSgdb()
     dl = DownloadManager(fm, jobs, settings, blocked=lambda _ip: False, game_check=lambda: False)
     srv = PocketScopeServer(settings, ROOT / "defaults" / "pwa", file_manager=fm, telemetry=hub,
-                            virtual_input=fast_input(uinput), jobs=jobs, downloads=dl,
+                            virtual_input=fast_input(uinput), clipboard=fake_clip, jobs=jobs, downloads=dl,  # type: ignore[arg-type]
                             steam=games, steamgriddb=sgdb)  # type: ignore[arg-type]
     mock_runner = None
     forge = None
@@ -370,9 +395,10 @@ async def main() -> int:
                 await check_8a(js, shot, tab, home)
                 await check_9a(js, shot, tab, home, games, sgdb, uinput)
                 await check_9d(js, shot, tab, forge, fake_fp, home, games)
+                await check_launch_options(js, shot, tab, games, fake_clip)
                 if console_errors:
                     raise RuntimeError(f"console errors: {console_errors}")
-                print("8a + 9a + 9d check: OK, no JS errors")
+                print("8a + 9a + 9d + launch_options check: OK, no JS errors")
     finally:
         stop.set()
         anim.cancel()
@@ -895,6 +921,116 @@ async def check_9d(js: Any, shot: Any, tab: Any, forge: Any, fake_fp: Any, home:
         await until("document.getElementById('lib-apps').innerText.toLowerCase().includes('port')", "Port listed in Apps")
     finally:
         games.steam_down = False
+
+
+async def check_launch_options(js: Any, shot: Any, tab: Any, games: Any, fake_clip: FakeClipboard) -> None:
+    def expect(cond: bool, what: str) -> None:
+        if not cond:
+            raise AssertionError(what)
+        print(f"  ok: {what}")
+
+    async def until(expr: str, what: str, timeout: float = 8.0) -> None:
+        loop = asyncio.get_running_loop()
+        end = loop.time() + timeout
+        while loop.time() < end:
+            if await js(f"Boolean({expr})"):
+                print(f"  ok: {what}")
+                return
+            await asyncio.sleep(0.1)
+        raise AssertionError(f"timed out waiting for: {what}")
+
+    fake = games.fake
+    await tab("input", 0.3)
+
+    # 1. Chip toggling & WINEDLLOVERRIDES merge + clean removal without bare %command%
+    await js("document.querySelector('[data-lo-chip=\"bepinex-proton\"]').click()")
+    expect(
+        await js("document.getElementById('in-lo-input').value") == 'WINEDLLOVERRIDES="winhttp=n,b" %command%',
+        "BepInEx (Proton) chip sets WINEDLLOVERRIDES",
+    )
+    await js("document.querySelector('[data-lo-chip=\"add-dll\"]').click()")
+    await js("(() => { const i = document.getElementById('in-lo-dll-input'); i.value = 'dinput8'; document.getElementById('in-lo-dll-add').click(); })()")
+    expect(
+        await js("document.getElementById('in-lo-input').value") == 'WINEDLLOVERRIDES="winhttp=n,b;dinput8=n,b" %command%',
+        "+ DLL merges dinput8=n,b into WINEDLLOVERRIDES",
+    )
+    await js("document.querySelector('[data-lo-chip=\"mangohud\"]').click()")
+    expect(
+        await js("document.getElementById('in-lo-input').value") == 'WINEDLLOVERRIDES="winhttp=n,b;dinput8=n,b" mangohud %command%',
+        "MangoHud chip adds wrapper before %command%",
+    )
+    await js("document.querySelector('[data-lo-chip=\"bepinex-proton\"]').click()")
+    await js("document.querySelector('[data-lo-chip=\"mangohud\"]').click()")
+    await js("(() => { const i = document.getElementById('in-lo-input'); i.value = ''; i.dispatchEvent(new Event('input')); })()")
+    await js("document.querySelector('[data-lo-chip=\"mangohud\"]').click()")
+    await js("document.querySelector('[data-lo-chip=\"mangohud\"]').click()")
+    expect(
+        await js("document.getElementById('in-lo-input').value") == "",
+        "Toggling off last wrapper leaves empty string (never bare %command%)",
+    )
+
+    # 2. Bare %command% warning + Fix button
+    await js("(() => { const i = document.getElementById('in-lo-input'); i.value = '%command% -dx11'; i.dispatchEvent(new Event('input')); })()")
+    await until("!document.getElementById('in-lo-warn').hidden", "Bare %command% warning shown")
+    expect(await js("document.getElementById('in-lo-apply-steam').disabled === true"), "Save to Steam disabled on bare %command%")
+    await js("document.getElementById('in-lo-fix').click()")
+    expect(await js("document.getElementById('in-lo-input').value") == "-dx11", "Fix strips bare leading %command%")
+    await until("document.getElementById('in-lo-warn').hidden", "Warning hides after Fix")
+
+    # 3. Saved preset add -> apply -> delete
+    await js("document.getElementById('in-lo-save-toggle').click()")
+    await js("(() => { document.getElementById('in-lo-save-label').value = 'HDR + NVAPI'; document.getElementById('in-lo-input').value = 'DXVK_HDR=1 PROTON_ENABLE_NVAPI=1 %command%'; document.getElementById('in-lo-input').dispatchEvent(new Event('input')); })()")
+    await js("document.getElementById('in-lo-save-btn').click()")
+    await until("document.querySelectorAll('#in-lo-saved .lo-saved-pill').length === 1", "Saved preset appears")
+    await js("document.getElementById('in-lo-clear-steam').click()")
+    await js("document.querySelector('#in-lo-saved .lo-saved-apply').click()")
+    expect(
+        await js("document.getElementById('in-lo-input').value") == "DXVK_HDR=1 PROTON_ENABLE_NVAPI=1 %command%",
+        "Tapping saved preset applies it",
+    )
+    await js("document.querySelector('#in-lo-saved .lo-saved-del').click()")
+    await js("document.querySelector('#in-lo-saved .lo-saved-del').click()")
+    await until("document.querySelectorAll('#in-lo-saved .lo-saved-pill').length === 0", "Two-tap delete removes saved preset")
+
+    # 4. To Steam game: pick Hollow Knight, toggle chip, Save to Steam
+    await js("document.getElementById('in-lo-pick').click()")
+    await until("document.querySelectorAll('#fs-sheet-body .app-row').length >= 1", "Steam app picker lists installed games")
+    await js("__t.click('#fs-sheet-body .app-row', 'Hollow Knight')")
+    await until("document.getElementById('in-lo-pick-name').textContent.includes('Hollow Knight')", "Hollow Knight selected")
+    await js("document.getElementById('in-lo-clear-steam').click()")
+    await js("document.querySelector('[data-lo-chip=\"bepinex-proton\"]').click()")
+    await js("document.getElementById('in-lo-apply-steam').click()")
+    await until("document.getElementById('in-lo-status').textContent.includes('Saved')", "Saved to Steam status shown")
+    expect(
+        fake.apps[367520]["launch_options"] == 'WINEDLLOVERRIDES="winhttp=n,b" %command%',
+        "Hollow Knight launch options updated in FakeSteam",
+    )
+
+    # 5. To Text box: Put in Text and Insert & Paste
+    await js("document.querySelector('[data-lo-mode=\"text\"]').click()")
+    await until("document.getElementById('in-lo-game-row').hidden === true", "Text mode hides game picker")
+    await js("document.getElementById('in-lo-insert-text').click()")
+    expect(
+        await js("document.getElementById('in-text').value") == 'WINEDLLOVERRIDES="winhttp=n,b" %command%',
+        "Put in Text fills main Text box",
+    )
+    await js("document.getElementById('in-lo-insert-paste').click()")
+    await until("document.getElementById('in-lo-status').textContent.includes('Pasted')", "Insert & Paste sends clipboard")
+    expect(
+        bool(fake_clip.copied) and fake_clip.copied[-1] == 'WINEDLLOVERRIDES="winhttp=n,b" %command%',
+        "FakeClipboard captured Insert & Paste string",
+    )
+
+    # 6. Library -> Game sheet -> Advanced -> Launch options...
+    await tab("home", 0.4)
+    await js("document.querySelector('#lib-grid .lib-tile').click()")
+    await until("__t.sheetText().toLowerCase().includes('advanced')", "Game sheet opens")
+    await js("__t.click('#fs-sheet-body summary', 'Advanced')")
+    await until("Array.from(document.querySelectorAll('#fs-sheet-body button')).some(b => b.textContent.includes('Launch options'))", "Launch options button visible in Advanced")
+    await js("__t.click('#fs-sheet-body button', 'Launch options')")
+    await until("!document.getElementById('tab-input').hidden", "Launch options... switches to Input tab")
+    await until("document.getElementById('in-lo-status').textContent.includes('Loaded')", "Selected shortcut loads into Launch Options card")
+    await shot("input-launch-options")
 
 
 if __name__ == "__main__":

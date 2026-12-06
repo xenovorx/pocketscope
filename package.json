@@ -1,6 +1,6 @@
 {
   "name": "pocketscope",
-  "version": "0.3.0-dev.2",
+  "version": "0.3.0-dev.3",
   "description": "QR-paired LAN companion PWA for Decky Loader (file manager, telemetry, remote input)",
   "type": "module",
   "license": "GPL-3.0-or-later",

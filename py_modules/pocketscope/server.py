@@ -205,9 +205,15 @@ class PocketScopeServer:
         app.router.add_post("/api/input/key", self._handle_input_key)
         app.router.add_post("/api/input/clipboard", self._handle_input_clipboard)
         app.router.add_post("/api/input/cancel", self._handle_input_cancel)
+        app.router.add_get("/api/launch-options/presets", self._handle_launch_presets_list)
+        app.router.add_post("/api/launch-options/presets", self._handle_launch_presets_add)
+        app.router.add_delete("/api/launch-options/presets/{preset_id}", self._handle_launch_presets_delete)
         app.router.add_get("/api/steam/status", self._handle_steam_status)
         app.router.add_get("/api/steam/compat-tools", self._handle_steam_tools)
         app.router.add_post("/api/steam/scan", self._handle_steam_scan)
+        app.router.add_get("/api/steam/apps", self._handle_steam_apps)
+        app.router.add_get("/api/steam/apps/{appid}/launch-options", self._handle_steam_launch_options_get)
+        app.router.add_post("/api/steam/apps/{appid}/launch-options", self._handle_steam_launch_options_set)
         app.router.add_get("/api/steam/shortcuts", self._handle_steam_shortcuts)
         app.router.add_post("/api/steam/shortcuts", self._handle_steam_add)
         app.router.add_get("/api/steam/shortcuts/{appid}", self._handle_steam_shortcut)
@@ -793,6 +799,29 @@ class PocketScopeServer:
         except (FileError, SteamError) as exc:
             return self._steam_error(exc)
 
+    async def _handle_steam_apps(self, _request: web.Request) -> web.StreamResponse:
+        try:
+            return self._ok({"apps": await self.steam.list_installed_apps()})
+        except (FileError, SteamError) as exc:
+            return self._steam_error(exc)
+
+    async def _handle_steam_launch_options_get(self, request: web.Request) -> web.StreamResponse:
+        try:
+            app = await self.steam.get_launch_options(request.match_info.get("appid", ""))
+            return self._ok({"app": app})
+        except (FileError, SteamError) as exc:
+            return self._steam_error(exc)
+
+    async def _handle_steam_launch_options_set(self, request: web.Request) -> web.StreamResponse:
+        try:
+            body = await self._read_json_body(request)
+            if "launch_options" not in body or not isinstance(body.get("launch_options"), str):
+                raise FileError(400, "launch_options must be a string")
+            res = await self.steam.set_launch_options(request.match_info.get("appid", ""), body["launch_options"])
+            return self._ok(res)
+        except (FileError, SteamError) as exc:
+            return self._steam_error(exc)
+
     async def _handle_install_start(self, request: web.Request) -> web.StreamResponse:
         try:
             body = await self._read_json_body(request)
@@ -958,6 +987,26 @@ class PocketScopeServer:
             return web.json_response(res, headers={"Cache-Control": "no-store"})
         except (InputError, ClipboardError) as exc:
             return web.json_response({"error": exc.message}, status=exc.status)
+
+    async def _handle_launch_presets_list(self, _request: web.Request) -> web.StreamResponse:
+        return self._ok({"presets": self.settings.launch_presets()})
+
+    async def _handle_launch_presets_add(self, request: web.Request) -> web.StreamResponse:
+        try:
+            body = await self._read_json_body(request)
+            presets = self.settings.add_launch_preset(body.get("label"), body.get("value"))
+            return self._ok({"ok": True, "presets": presets})
+        except FileError as exc:
+            return self._steam_error(exc)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400, headers={"Cache-Control": "no-store"})
+
+    async def _handle_launch_presets_delete(self, request: web.Request) -> web.StreamResponse:
+        try:
+            presets = self.settings.delete_launch_preset(request.match_info.get("preset_id", ""))
+            return self._ok({"ok": True, "presets": presets})
+        except KeyError:
+            return web.json_response({"error": "Preset not found"}, status=404, headers={"Cache-Control": "no-store"})
 
     async def _handle_ws_input(self, ws: web.WebSocketResponse, kind: str, msg: dict[str, Any]) -> None:
         def num(key: str) -> float:

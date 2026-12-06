@@ -169,6 +169,71 @@
         <p class="in-hint"><strong>Type</strong> presses keys (US keyboard characters only). <strong>Copy</strong> puts the text on the console clipboard; <strong>Paste</strong> copies it and presses Ctrl+V (any language or emoji).</p>
       </div>
 
+      <div class="card in-card" id="in-lo-card">
+        <div class="mon-card-head">
+          <span class="mon-kicker-wrap">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+            <span class="card-kicker">Launch Options</span>
+          </span>
+          <span id="in-lo-status" class="mon-sub"></span>
+        </div>
+
+        <div class="seg lo-seg" role="tablist" aria-label="Launch options target">
+          <button class="seg-btn active" data-lo-mode="steam" type="button" role="tab" aria-selected="true">To Steam game</button>
+          <button class="seg-btn" data-lo-mode="text" type="button" role="tab" aria-selected="false">To Text box</button>
+        </div>
+
+        <div id="in-lo-game-row" class="lo-game-wrap">
+          <div class="lo-picker-row">
+            <button id="in-lo-pick" class="btn-secondary lo-pick-btn" type="button">
+              <span id="in-lo-pick-name">Choose a game…</span>
+              <span class="lo-pick-change">Pick</span>
+            </button>
+          </div>
+          <div id="in-lo-game-meta" class="fs-meta" hidden></div>
+        </div>
+
+        <textarea id="in-lo-input" class="input-text in-textarea lo-textarea" rows="2" maxlength="1024"
+          placeholder='e.g. WINEDLLOVERRIDES="winhttp=n,b" %command%'
+          autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
+
+        <div id="in-lo-warn" class="lo-warn" hidden>
+          <span id="in-lo-warn-text"></span>
+          <button id="in-lo-fix" class="btn-ghost lo-fix-btn" type="button" hidden>Fix</button>
+        </div>
+
+        <div id="in-lo-chips" class="lo-chips"></div>
+
+        <div id="in-lo-dll-row" class="lo-inline-row" hidden>
+          <input id="in-lo-dll-input" class="input-text" type="text" maxlength="64"
+            placeholder="DLL name (e.g. dinput8, version, dxgi)"
+            autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false">
+          <button id="in-lo-dll-add" class="btn-secondary" type="button">Add</button>
+        </div>
+
+        <div class="lo-saved-head">
+          <span class="dl-label">Saved</span>
+          <button id="in-lo-save-toggle" class="btn-ghost lo-mini-btn" type="button">+ Save current</button>
+        </div>
+        <div id="in-lo-save-row" class="lo-inline-row" hidden>
+          <input id="in-lo-save-label" class="input-text" type="text" maxlength="48"
+            placeholder="Preset name (e.g. BepInEx, HDR + NVAPI)"
+            autocapitalize="words" autocomplete="off" spellcheck="false">
+          <button id="in-lo-save-btn" class="btn-primary" type="button">Save</button>
+        </div>
+        <div id="in-lo-saved" class="lo-chips"></div>
+
+        <div id="in-lo-steam-actions" class="lo-actions">
+          <button id="in-lo-apply-steam" class="btn-primary" type="button" disabled>Save to Steam</button>
+          <button id="in-lo-clear-steam" class="btn-secondary" type="button">Clear</button>
+        </div>
+        <div id="in-lo-text-actions" class="lo-actions lo-actions-3" hidden>
+          <button id="in-lo-insert-paste" class="btn-primary" type="button">Insert &amp; Paste</button>
+          <button id="in-lo-insert-text" class="btn-secondary" type="button">Put in Text</button>
+          <button id="in-lo-clear-text" class="btn-ghost" type="button">Clear</button>
+        </div>
+      </div>
+
       <div class="card in-card">
         <div class="mon-card-head">
           <span class="mon-kicker-wrap">
