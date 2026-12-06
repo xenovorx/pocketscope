@@ -5467,12 +5467,21 @@
     }
   }
 
+  let loLoadSeq = 0;
+
   async function selectLaunchGame(appid, fallbackName = "") {
+    const seq = ++loLoadSeq;
     showInError("");
     inLoStatus.textContent = "Loading…";
-    if (fallbackName) inLoPickName.textContent = fallbackName;
+    // Forget the previous game first: if this load fails, "Save to Steam"
+    // must not write to the old game while the label shows the new one.
+    loState.selectedApp = null;
+    inLoGameMeta.hidden = true;
+    inLoPickName.textContent = fallbackName || "Choose a game…";
+    syncLaunchOptionsUi();
     try {
       const res = await apiJson(`/api/steam/apps/${encodeURIComponent(appid)}/launch-options`);
+      if (seq !== loLoadSeq) return; // a newer pick won
       const app = res.app;
       loState.selectedApp = app;
       inLoPickName.textContent = app.name || fallbackName || `App ${appid}`;
@@ -5481,7 +5490,9 @@
       inLoInput.value = app.launch_options || "";
       inLoStatus.textContent = app.running ? "Game is running (takes effect next launch)" : "Loaded";
     } catch (err) {
+      if (seq !== loLoadSeq) return;
       inLoStatus.textContent = "";
+      inLoPickName.textContent = "Choose a game…";
       showInError(steamDownText(err));
     }
     syncLaunchOptionsUi();

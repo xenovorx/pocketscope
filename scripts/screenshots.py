@@ -1005,6 +1005,7 @@ async def check_launch_options(js: Any, shot: Any, tab: Any, games: Any, fake_cl
     await until("document.querySelectorAll('#fs-sheet-body .app-row').length >= 1", "Steam app picker lists installed games")
     await js("__t.click('#fs-sheet-body .app-row', 'Hollow Knight')")
     await until("document.getElementById('in-lo-pick-name').textContent.includes('Hollow Knight')", "Hollow Knight selected")
+    await until("document.getElementById('in-lo-status').textContent === 'Loaded'", "Hollow Knight's options loaded")
     await js("document.getElementById('in-lo-clear-steam').click()")
     await js("document.querySelector('[data-lo-chip=\"bepinex-proton\"]').click()")
     await js("document.getElementById('in-lo-apply-steam').click()")
@@ -1013,6 +1014,20 @@ async def check_launch_options(js: Any, shot: Any, tab: Any, games: Any, fake_cl
         fake.apps[367520]["launch_options"] == 'WINEDLLOVERRIDES="winhttp=n,b" %command%',
         "Hollow Knight launch options updated in FakeSteam",
     )
+
+    # 4b. A pick whose load fails must not leave the old game selected
+    # (Save to Steam would otherwise write to Hollow Knight).
+    await js("document.getElementById('in-lo-pick').click()")
+    await until("document.querySelectorAll('#fs-sheet-body .app-row').length >= 1", "picker lists games again")
+    hk = fake.apps.pop(367520)
+    await js("__t.click('#fs-sheet-body .app-row', 'Hollow Knight')")
+    await until("document.getElementById('in-lo-pick-name').textContent.includes('Choose a game')", "failed load resets the game label")
+    expect(await js("document.getElementById('in-lo-apply-steam').disabled === true"), "Save to Steam disabled after a failed load")
+    fake.apps[367520] = hk
+    await js("document.getElementById('in-lo-pick').click()")
+    await until("document.querySelectorAll('#fs-sheet-body .app-row').length >= 1", "picker lists games a third time")
+    await js("__t.click('#fs-sheet-body .app-row', 'Hollow Knight')")
+    await until("document.getElementById('in-lo-status').textContent === 'Loaded'", "Hollow Knight loads again")
 
     # 5. To Text box: Put in Text and Insert & Paste
     await js("document.querySelector('[data-lo-mode=\"text\"]').click()")
