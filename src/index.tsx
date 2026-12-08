@@ -97,11 +97,17 @@ const installPluginUpdate = async (path: string, version: string, sha256: string
   await backend.call("utilities/install_plugin", `file://${path}`, "PocketScope", version, sha256, PluginInstallType.UPDATE);
 };
 
-const onUpdateFound = (u: UpdateInfo) => {
+let toastedVersion = "";
+
+// Once per version and Steam session: from the backend's event or from asking it directly.
+const onUpdateFound = (u: UpdateInfo | null | undefined) => {
+  if (!u?.has_update || !u.latest_version || u.latest_version === toastedVersion) return;
+  toastedVersion = u.latest_version;
   try {
     toaster.toast({
       title: "PocketScope update available",
-      body: `v${u.latest_version} is ready: open PocketScope in this menu to install it`,
+      body: `v${u.latest_version}: open PocketScope in the Quick Access Menu to install it`,
+      duration: 8000,
     });
   } catch {
     // Ignore toast errors outside the live Decky UI
@@ -545,12 +551,20 @@ const PhoneIcon = () => (
 export default definePlugin(() => {
   // Registered here, not in Content, so the toast shows without opening the panel.
   const listener = addEventListener<[UpdateInfo]>(UPDATE_EVENT, onUpdateFound);
+  // Decky drops plugin events while Steam's UI isn't connected (a cold boot can take
+  // longer than the backend's check), so also ask for the result after loading.
+  const timers = [5_000, 60_000].map((ms) =>
+    window.setTimeout(() => {
+      call<[], UpdateInfo>("get_update_status").then(onUpdateFound, () => undefined);
+    }, ms)
+  );
   return {
     name: "PocketScope",
     titleView: <div className={staticClasses.Title}>PocketScope</div>,
     content: <Content />,
     icon: <PhoneIcon />,
     onDismount() {
+      timers.forEach((t) => window.clearTimeout(t));
       removeEventListener(UPDATE_EVENT, listener);
     },
   };
