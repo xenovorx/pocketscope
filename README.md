@@ -27,7 +27,11 @@ PocketScope is distributed as a release zip, not through the Decky Plugin Store.
 3. In the new **Developer** page: **Install Plugin from ZIP File** (pick the downloaded zip) or **Install Plugin from URL** (paste the release asset URL).
 4. Open PocketScope in the Quick Access Menu and scan the QR code with your phone.
 
-To update, install the newer zip the same way. To uninstall, use Decky's plugin list.
+To uninstall, use Decky's plugin list.
+
+### Updates
+
+From v0.3.1 on, PocketScope can update itself. When **Check for updates automatically** is on (the default; the switch is in the phone app's ⚙ Settings), it asks github.com once each time it starts whether a newer release exists, using the `releases/latest` redirect (no GitHub API calls, nothing about your console is sent). When one does, the console shows a toast, the phone app's ⚙ gets a dot, and the panel's **Updates** section offers **Update to vX.Y.Z**; **Check for Updates** there asks again at any time. Tapping Update downloads the release zip, checks it against the release's `SHA256SUMS` and only then hands the checked file to Decky, which asks you to confirm. Your settings and paired phones are kept. Update is refused while a game or a job runs, and for a release without `SHA256SUMS`. Prereleases (`-dev`, `-rc` tags) are never offered. Older versions (v0.3.0 and earlier) have no updater: install the newer zip once the same way as above.
 
 ## Pairing and security
 
@@ -37,7 +41,7 @@ To update, install the newer zip the same way. To uninstall, use Decky's plugin 
 - It is plain HTTP. Use it on networks you trust, or over Tailscale.
 - **Downloads** accept only `http://`/`https://` links and refuse the console's own loopback addresses (checked on every redirect and at DNS time). Query strings and passwords in links, and tracker URLs in magnets, are left out of job titles and logs; job logs are private to your user (`0700`/`0600`). Torrent paths are checked before anything is written, and files land in a hidden staging folder until they are complete. `aria2c` runs only while a torrent does, listens on `127.0.0.1` with a random secret that is never on its command line, and stops about a minute after the last torrent (or with the plugin). Seeding is off by default.
 - **Steam games** talk to Steam's own UI through the same local Chromium debug port Decky uses; PocketScope never edits `shortcuts.vdf`. Windows shortcuts keep `LD_PRELOAD` (the Steam overlay needs it); clearing it is an opt-in for native Linux games only. A SteamGridDB API key is stored in the plugin's private (`0600`) settings file, is never sent back to the phone or written to logs, and artwork is only downloaded from SteamGridDB's own HTTPS hosts (PNG/JPEG, size-capped).
-- **AppImages and Flatpaks**: release lookups go to GitHub/GitLab/Codeberg only when you ask (no background polling). A downloaded AppImage is checked for an x86-64 ELF + AppImage signature **without running it**, installed under a stable name (so Steam shortcuts survive updates) and keeps the previous version as `.prev` for Roll back; updates are refused while the app or a game runs. Flatpaks are installed, updated and removed in the **user** installation only (`flatpak --user`, never polkit or sudo); app IDs are checked before they reach `flatpak`, folder access is granted only to a folder you browse to (never Home itself or `/`), and a Flatpak's Steam shortcut never gets a Proton version.
+- **AppImages and Flatpaks**: release lookups go to GitHub/GitLab/Codeberg only when you ask (no background polling; PocketScope's own update check is the one automatic lookup, see *Updates*). A downloaded AppImage is checked for an x86-64 ELF + AppImage signature **without running it**, installed under a stable name (so Steam shortcuts survive updates) and keeps the previous version as `.prev` for Roll back; updates are refused while the app or a game runs. Flatpaks are installed, updated and removed in the **user** installation only (`flatpak --user`, never polkit or sudo); app IDs are checked before they reach `flatpak`, folder access is granted only to a folder you browse to (never Home itself or `/`), and a Flatpak's Steam shortcut never gets a Proton version.
 - The plugin runs as your normal user (`flags: []`), never as root, so uploaded and extracted files belong to you. File access is limited to your home folder and mounted drives (`/run/media/<user>`, `/mnt`); symlink and `..` escapes are blocked and archive members are checked before anything is extracted.
 
 ## Requirements and distro notes
@@ -63,7 +67,7 @@ pnpm run typecheck && pnpm run build                 # -> dist/index.js
 python3 -m venv .venv && .venv/bin/pip install aiohttp
 .venv/bin/python -m unittest discover -s tests -v   # backend tests
 python3 scripts/fetch_aria2c.py                      # -> bin/aria2c (static, SHA-256 pinned; optional)
-python3 scripts/package.py                           # -> out/pocketscope-v<version>.zip
+python3 scripts/package.py                           # -> out/pocketscope-v<version>.zip + out/SHA256SUMS
 .venv/bin/python scripts/screenshots.py              # re-render the README screenshots (needs chromium)
 ```
 
@@ -71,12 +75,14 @@ python3 scripts/package.py                           # -> out/pocketscope-v<vers
 |---|---|
 | `src/` | Quick Access Menu panel (React, `@decky/ui`) with the QR code |
 | `main.py` | Decky entry point (`_main`, `_unload`, the panel's RPC calls) |
-| `py_modules/pocketscope/` | Backend: `server.py` (aiohttp), `auth.py`, `files.py`, `archives.py`, `jobs.py`, `downloads.py`, `telemetry.py`, `uinput_hid.py`, `clipboard.py`, `steam_cef.py`, `steam_games.py`, `steamgriddb.py`, `launch_options.py`, `releases.py` + `apps.py` (AppImages and ports), `flatpaks.py`, `net.py` |
+| `py_modules/pocketscope/` | Backend: `server.py` (aiohttp), `auth.py`, `files.py`, `archives.py`, `jobs.py`, `downloads.py`, `telemetry.py`, `uinput_hid.py`, `clipboard.py`, `steam_cef.py`, `steam_games.py`, `steamgriddb.py`, `launch_options.py`, `releases.py` + `apps.py` (AppImages and ports), `flatpaks.py`, `updater.py` (self-update), `net.py` |
 | `defaults/pwa/` | The phone web app (plain HTML/CSS/JS, no build step). Decky's packager copies `defaults/*` to the plugin root, so it ships as `pwa/` |
 | `tests/` | `unittest` suite with fixture `/proc` and `/sys` trees and a mocked `/dev/uinput` |
 | `scripts/` | Release zip builder, screenshot renderer, static `aria2c` fetcher |
 
 The release zip has the same layout as `decky plugin build`: `LICENSE`, `README.md`, `main.py`, `package.json`, `plugin.json`, `dist/`, `bin/` (mode 0755), `py_modules/` and the contents of `defaults/`.
+
+**Releasing:** set the version in `package.json` and `py_modules/pocketscope/__init__.py`, commit, and push a tag `vX.Y.Z`. The *Release* workflow runs the tests, builds the zip and `SHA256SUMS` and publishes the release; tags with a `-` (`v0.4.0-dev.1`) become prereleases. Never replace a zip under a tag that is already published: bump the version instead (installed copies check the zip against `SHA256SUMS`).
 
 ## How this was made
 

@@ -13,6 +13,7 @@ The zip is reproducible: fixed timestamps and sorted entries.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 import zipfile
@@ -80,14 +81,23 @@ def build(root: Path, out_dir: Path) -> Path:
     return zip_path
 
 
+def write_sha256sums(zip_path: Path) -> Path:
+    """Write ``SHA256SUMS`` alongside ``zip_path`` in ``sha256sum`` format."""
+    digest = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+    sums_path = zip_path.parent / "SHA256SUMS"
+    sums_path.write_text(f"{digest}  {zip_path.name}\n", encoding="utf-8")
+    return sums_path
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--out", default=str(ROOT / "out"), help="output directory (default: out/)")
     args = ap.parse_args()
     zip_path = build(ROOT, Path(args.out))
+    sums_path = write_sha256sums(zip_path)
     with zipfile.ZipFile(zip_path) as zf:
         names = [n for n in zf.namelist() if not n.endswith("/")]
-    print(f"{zip_path} ({zip_path.stat().st_size} bytes, {len(names)} files)")
+    print(f"{zip_path} ({zip_path.stat().st_size} bytes, {len(names)} files, {sums_path.name})")
     return 0
 
 

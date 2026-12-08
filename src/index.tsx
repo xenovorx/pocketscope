@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
-import { call, definePlugin } from "@decky/api";
+import { addEventListener, call, definePlugin, removeEventListener, toaster } from "@decky/api";
 import {
   ButtonItem,
   DropdownItem,
+  Navigation,
   PanelSection,
   PanelSectionRow,
   SingleDropdownOption,
@@ -17,6 +18,22 @@ interface NetInterface {
   iface: string;
   kind: string;
   label: string;
+}
+
+interface UpdateInfo {
+  current_version: string;
+  latest_version: string;
+  latest_tag: string;
+  has_update: boolean;
+  release_url: string;
+  asset_name: string;
+  asset_url: string;
+  sha256: string;
+  checked_ok: boolean;
+  checked_at: number;
+  error: string;
+  active_jobs: number;
+  gaming: boolean;
 }
 
 interface PocketScopeState {
@@ -34,6 +51,7 @@ interface PocketScopeState {
   active_jobs?: number;
   top_job?: { title: string; percent: number } | null;
   token_epoch?: number;
+  update?: UpdateInfo;
 }
 
 interface RpcResponse {
@@ -41,6 +59,54 @@ interface RpcResponse {
   error?: string;
   state?: PocketScopeState;
 }
+
+enum PluginInstallType {
+  INSTALL = 0,
+  REINSTALL = 1,
+  UPDATE = 2,
+  DOWNGRADE = 3,
+}
+
+interface PreparedUpdate {
+  ok: boolean;
+  error?: string;
+  path?: string;
+  sha256?: string;
+  version?: string;
+  release_url?: string;
+}
+
+// Decky Loader's own backend bridge. It is internal (not part of @decky/api),
+// so a Decky update may remove it: callers fall back to the release page.
+declare global {
+  interface Window {
+    DeckyBackend?: { call: (route: string, ...args: unknown[]) => Promise<unknown> };
+  }
+}
+
+const UPDATE_EVENT = "pocketscope_update";
+
+// Hands Decky a zip our backend already downloaded and checked against
+// SHA256SUMS. Decky uninstalls the old plugin before it compares the hash, so
+// it must never get a URL or hash that could still change under it.
+const installPluginUpdate = async (path: string, version: string, sha256: string) => {
+  const backend = window.DeckyBackend;
+  if (!backend) {
+    throw new Error("Decky's installer isn't available");
+  }
+  await backend.call("utilities/install_plugin", `file://${path}`, "PocketScope", version, sha256, PluginInstallType.UPDATE);
+};
+
+const onUpdateFound = (u: UpdateInfo) => {
+  try {
+    toaster.toast({
+      title: "PocketScope update available",
+      body: `v${u.latest_version} is ready: open PocketScope in this menu to install it`,
+    });
+  } catch {
+    // Ignore toast errors outside the live Decky UI
+  }
+};
 
 function QrCodeSvg({ value, size = 188 }: { value: string; size?: number }) {
   const pathData = useMemo(() => {
@@ -95,6 +161,8 @@ function Content() {
   const [portInput, setPortInput] = useState("8795");
   const [pinInput, setPinInput] = useState("");
   const [feedback, setFeedback] = useState("");
+  const [updateMsg, setUpdateMsg] = useState("");
+  const [releaseUrl, setReleaseUrl] = useState("");
   const [busy, setBusy] = useState(false);
 
   const syncState = (next: PocketScopeState, updatePort = false) => {
@@ -228,6 +296,54 @@ function Content() {
     }
   };
 
+  const handleCheckUpdate = async () => {
+    setBusy(true);
+    setUpdateMsg("");
+    setReleaseUrl("");
+    try {
+      const res = await call<[boolean], UpdateInfo>("check_update", true);
+      setState((prev) => (prev ? { ...prev, update: res } : prev));
+      if (!res.checked_ok) {
+        setUpdateMsg(res.error || "Couldn't check for updates");
+      } else if (res.has_update) {
+        setUpdateMsg(`v${res.latest_version} available`);
+      } else {
+        setUpdateMsg("Up to date");
+      }
+    } catch (err) {
+      console.error("PocketScope: update check failed", err);
+      setUpdateMsg("Couldn't check for updates");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    const u = state?.update;
+    if (!u?.has_update) return;
+    setBusy(true);
+    setReleaseUrl("");
+    setUpdateMsg("Downloading and checking the update…");
+    let url = u.release_url;
+    try {
+      const prep = await call<[], PreparedUpdate>("prepare_update");
+      url = prep.release_url || url;
+      if (!prep.ok || !prep.path || !prep.sha256 || !prep.version) {
+        setUpdateMsg(`${prep.error || "Couldn't download the update"}. Install the zip from the release page.`);
+        setReleaseUrl(url);
+        return;
+      }
+      await installPluginUpdate(prep.path, prep.version, prep.sha256);
+      setUpdateMsg("Confirm the update in Decky's window.");
+    } catch (err) {
+      console.error("PocketScope: update failed", err);
+      setUpdateMsg("Couldn't start Decky's installer. Install the zip from the release page.");
+      setReleaseUrl(url);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const jobsText = state?.active_jobs
     ? state.top_job
       ? ` · 1 job ${state.top_job.percent}%`
@@ -342,6 +458,78 @@ function Content() {
           </PanelSectionRow>
         )}
       </PanelSection>
+
+      <PanelSection title="Updates">
+        <PanelSectionRow>
+          <div style={{ fontSize: "12px", color: "#8b949e" }}>
+            {`Installed: v${state?.version ?? "?"} · ${
+              state?.update?.checked_ok
+                ? state.update.has_update
+                  ? `v${state.update.latest_version} available`
+                  : "Up to date"
+                : state?.update?.error
+                  ? state.update.error
+                  : "Not checked yet"
+            }`}
+          </div>
+        </PanelSectionRow>
+
+        {state?.update?.has_update && (state.update.gaming || (state.update.active_jobs ?? 0) > 0) && (
+          <PanelSectionRow>
+            <div style={{ fontSize: "12px", color: "#fbbf24" }}>
+              {state.update.gaming
+                ? "Close the running game before updating."
+                : "Wait for active jobs to finish before updating."}
+            </div>
+          </PanelSectionRow>
+        )}
+
+        {state?.update?.has_update && !state.update.sha256 && (
+          <PanelSectionRow>
+            <div style={{ fontSize: "12px", color: "#fbbf24" }}>
+              This release has no checksum file, so it can't be installed from here. Install the zip from the release
+              page.
+            </div>
+          </PanelSectionRow>
+        )}
+
+        {state?.update?.has_update && (
+          <PanelSectionRow>
+            <ButtonItem
+              layout="below"
+              disabled={
+                busy || !state.update.sha256 || state.update.gaming || (state.update.active_jobs ?? 0) > 0
+              }
+              onClick={handleInstallUpdate}
+            >
+              {`Update to v${state.update.latest_version}`}
+            </ButtonItem>
+          </PanelSectionRow>
+        )}
+
+        <PanelSectionRow>
+          <ButtonItem layout="below" disabled={busy} onClick={handleCheckUpdate}>
+            Check for Updates
+          </ButtonItem>
+        </PanelSectionRow>
+
+        {updateMsg && (
+          <PanelSectionRow>
+            <div style={{ fontSize: "12px", color: "#8b949e" }}>{updateMsg}</div>
+          </PanelSectionRow>
+        )}
+
+        {(releaseUrl || (state?.update?.has_update && !state.update.sha256)) && (
+          <PanelSectionRow>
+            <ButtonItem
+              layout="below"
+              onClick={() => Navigation.NavigateToExternalWeb(releaseUrl || state?.update?.release_url || "")}
+            >
+              Open the release page
+            </ButtonItem>
+          </PanelSectionRow>
+        )}
+      </PanelSection>
     </>
   );
 }
@@ -354,10 +542,16 @@ const PhoneIcon = () => (
   </svg>
 );
 
-export default definePlugin(() => ({
-  name: "PocketScope",
-  titleView: <div className={staticClasses.Title}>PocketScope</div>,
-  content: <Content />,
-  icon: <PhoneIcon />,
-  onDismount() {},
-}));
+export default definePlugin(() => {
+  // Registered here, not in Content, so the toast shows without opening the panel.
+  const listener = addEventListener<[UpdateInfo]>(UPDATE_EVENT, onUpdateFound);
+  return {
+    name: "PocketScope",
+    titleView: <div className={staticClasses.Title}>PocketScope</div>,
+    content: <Content />,
+    icon: <PhoneIcon />,
+    onDismount() {
+      removeEventListener(UPDATE_EVENT, listener);
+    },
+  };
+});

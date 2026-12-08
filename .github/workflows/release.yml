@@ -1,0 +1,87 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test dependencies
+        run: python -m pip install --upgrade pip aiohttp
+
+      - name: Run Python unit tests
+        run: python -m unittest discover -s tests -v
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+          cache: pnpm
+
+      - name: Install frontend dependencies and build
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run typecheck
+          pnpm run build
+          node --check defaults/pwa/app.js
+
+      - name: Verify tag matches package versions
+        if: github.ref_type == 'tag'
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys
+          from pathlib import Path
+
+          tag_ver = os.environ["GITHUB_REF_NAME"].lstrip("vV")
+          pkg_ver = json.loads(Path("package.json").read_text(encoding="utf-8"))["version"]
+          init_text = Path("py_modules/pocketscope/__init__.py").read_text(encoding="utf-8")
+          m = re.search(r'__version__\s*=\s*"([^"]+)"', init_text)
+          init_ver = m.group(1) if m else ""
+          if tag_ver != pkg_ver or tag_ver != init_ver:
+              print(
+                  f"Version mismatch: tag={tag_ver!r}, package.json={pkg_ver!r}, __init__.py={init_ver!r}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          print(f"Verified version {tag_ver}")
+          PY
+
+      - name: Fetch static aria2c
+        run: python3 scripts/fetch_aria2c.py
+
+      - name: Build release zip and SHA256SUMS
+        run: python3 scripts/package.py
+
+      - name: Run packaging tests with built dist
+        run: python -m unittest tests/test_package.py -v
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          # v1.2.3-dev.4 style tags are prereleases: never "latest", never offered as an update.
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ !contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          files: |
+            out/pocketscope-v*.zip
+            out/SHA256SUMS

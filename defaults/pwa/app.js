@@ -1411,6 +1411,64 @@
         }
         void refreshTrash();
         const msg = el("div", "fs-meta");
+        const autoCheck = checkRow("Check for updates automatically (asks github.com once each time PocketScope starts)", st.check_updates !== false);
+        const updInfo = note("Checking for updates…");
+        const updLinkRow = el("div", "fs-meta");
+        updLinkRow.hidden = true;
+        const updCheckBtn = button("Check for updates", "btn-secondary", async () => {
+          updCheckBtn.disabled = true;
+          setNote(updInfo, "Checking GitHub Releases…");
+          try {
+            const u = await postJson("/api/update/check", {});
+            renderUpdateBlock(u);
+          } catch (e) {
+            setNote(updInfo, e.message, true);
+          }
+          updCheckBtn.disabled = false;
+        });
+
+        function renderUpdateBlock(u) {
+          if (!u) return;
+          settingsBtn.classList.toggle("has-update", Boolean(u.has_update));
+          updLinkRow.replaceChildren();
+          updLinkRow.hidden = true;
+          const ver = u.current_version ? `v${u.current_version}` : (conn.version ? `v${conn.version}` : "PocketScope");
+          if (!u.checked_ok) {
+            setNote(updInfo, u.error ? `${ver} — ${u.error}` : `${ver} — not checked yet.`);
+            return;
+          }
+          if (!u.has_update) {
+            setNote(updInfo, `${ver} — up to date.`);
+            return;
+          }
+          const extras = [];
+          if (u.gaming) extras.push("Close the running game first.");
+          else if (u.active_jobs) extras.push("Wait for active jobs to finish first.");
+          const how = u.sha256
+            ? "Open PocketScope in Decky's Quick Access Menu on the console to install it in one tap."
+            : "This release has no checksum file, so install its zip by hand from the release page.";
+          setNote(
+            updInfo,
+            `Update available: v${u.latest_version} (installed ${ver}). ${how}${extras.length ? " " + extras.join(" ") : ""}`
+          );
+          if (u.release_url) {
+            const a = el("a", "link-inline", "Release notes");
+            a.href = u.release_url;
+            a.target = "_blank";
+            a.rel = "noopener";
+            updLinkRow.appendChild(a);
+            updLinkRow.hidden = false;
+          }
+        }
+
+        void (async () => {
+          try {
+            const u = await apiJson("/api/update");
+            if (guard()) renderUpdateBlock(u);
+          } catch (e) {
+            if (guard()) setNote(updInfo, e.message, true);
+          }
+        })();
         const save = button("Save", "btn-primary", async () => {
           save.disabled = true;
           msg.textContent = "";
@@ -1421,6 +1479,7 @@
             speed_limit_kbps: Number(speed.value) || 0,
             throttle_while_gaming: throttle.box.checked,
             throttle_limit_kbps: Number(cap.value) || 5120,
+            check_updates: autoCheck.box.checked,
           };
           if (sgdbClear.box.checked) payload.steamgriddb_api_key = "";
           else if (sgdbKey.value.trim()) payload.steamgriddb_api_key = sgdbKey.value.trim();
@@ -1462,6 +1521,11 @@
           el("div", "card-kicker", "Steam artwork"),
           labelled("SteamGridDB API key (optional, from steamgriddb.com → Preferences → API)", sgdbKey),
           sgdbClear.lab,
+          el("div", "card-kicker", "Updates"),
+          autoCheck.lab,
+          updInfo,
+          updLinkRow,
+          updCheckBtn,
           save,
           msg
         );
@@ -5805,6 +5869,7 @@
 
   function refreshConnection() {
     void loadStatus();
+    void loadUpdateBadge();
     if (ws && ws.readyState === WebSocket.OPEN) measureLatency();
     else connectWs();
   }
@@ -5878,6 +5943,7 @@
       monState.subscribed = false;
       updateMonitorSubscription();
       void loadStatus();
+      void loadUpdateBadge();
       void loadJobs();
       measureLatency();
     });
@@ -5937,7 +6003,19 @@
     location.reload();
   });
 
+  async function loadUpdateBadge() {
+    try {
+      const res = await fetch("/api/update", { cache: "no-store" });
+      if (!res.ok) return;
+      const u = await res.json();
+      settingsBtn.classList.toggle("has-update", Boolean(u && u.has_update));
+    } catch {
+      // Best effort
+    }
+  }
+
   void loadStatus();
+  void loadUpdateBadge();
   void loadJobs(); // the "Needs you" banner shows right after a reload
   void loadLibrary(false);
   connectWs();

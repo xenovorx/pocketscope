@@ -30,6 +30,7 @@ from .steamgriddb import KINDS as SGDB_KINDS
 from .steamgriddb import SteamGridDB
 from .telemetry import TelemetryCollector, TelemetryHub
 from .uinput_hid import InputError, VirtualInput
+from .updater import UpdateChecker
 
 SESSION_COOKIE = "ps_session"
 _STATIC_ALLOWLIST = {
@@ -123,6 +124,8 @@ class PocketScopeServer:
         plugin_dir: Path | None = None,
         steam: SteamGames | None = None,
         steamgriddb: SteamGridDB | None = None,
+        updater: UpdateChecker | None = None,
+        check_updates_on_start: bool = True,
     ) -> None:
         self.settings = settings
         self.pwa_dir = Path(pwa_dir)
@@ -151,6 +154,13 @@ class PocketScopeServer:
         self.clipboard = clipboard or ClipboardBridge(logger=self.logger)
         self.steam = steam or SteamGames(self.files, self.jobs, logger=self.logger)
         self.sgdb = steamgriddb or SteamGridDB(lambda: self.settings.steamgriddb_api_key, logger=self.logger)
+        self.updater = updater or UpdateChecker(
+            current_version=__version__,
+            logger=self.logger,
+            active_jobs_fn=lambda: len(self.jobs.active_jobs()),
+            gaming_fn=self.downloads.game_check,
+        )
+        self._check_updates_on_start = check_updates_on_start
         self._bg: set[asyncio.Task[Any]] = set()
         self._steam_cleanup: asyncio.Task[Any] | None = None
         self.steam.on_cleanup_needed = self._ensure_steam_cleanup
@@ -200,6 +210,8 @@ class PocketScopeServer:
         app.router.add_post("/api/downloads/{job_id}/resume", self._handle_dl_resume)
         app.router.add_get("/api/settings", self._handle_settings_get)
         app.router.add_post("/api/settings", self._handle_settings_post)
+        app.router.add_get("/api/update", self._handle_update_get)
+        app.router.add_post("/api/update/check", self._handle_update_check)
         app.router.add_get("/api/input/status", self._handle_input_status)
         app.router.add_post("/api/input/text", self._handle_input_text)
         app.router.add_post("/api/input/key", self._handle_input_key)
@@ -700,6 +712,21 @@ class PocketScopeServer:
             self.jobs.inhibitor.update(self.jobs.active_count)
         return web.json_response(self._settings_payload(), headers={"Cache-Control": "no-store"})
 
+    @property
+    def update_dir(self) -> Path:
+        """Where a verified update zip waits for Decky (it reads it before uninstalling)."""
+        return Path(self.settings.dir) / "update"
+
+    async def prepare_update(self) -> dict[str, Any]:
+        return await self.updater.prepare_install(self.update_dir)
+
+    async def _handle_update_get(self, _request: web.Request) -> web.StreamResponse:
+        return web.json_response(self.updater.cached_status(), headers={"Cache-Control": "no-store"})
+
+    async def _handle_update_check(self, _request: web.Request) -> web.StreamResponse:
+        status = await self.updater.check(force=True)
+        return web.json_response(status, headers={"Cache-Control": "no-store"})
+
     # ------------------------------------------------------------- steam
 
     @staticmethod
@@ -1129,6 +1156,9 @@ class PocketScopeServer:
         self.last_error = ""
         self.logger.info("PocketScope listening on 0.0.0.0:%s", self.settings.port)
         self._ensure_steam_cleanup(30.0)
+        UpdateChecker.clear_downloads(self.update_dir)
+        if self._check_updates_on_start and self.settings.data.get("check_updates", True):
+            self.updater.schedule_startup_check(self._bg)
 
     def _spawn(self, coro: Any) -> None:
         task = asyncio.get_running_loop().create_task(coro)
@@ -1233,4 +1263,5 @@ class PocketScopeServer:
             "active_jobs": len(active),
             "top_job": top_job,
             "token_epoch": self.settings.token_epoch,
+            "update": self.updater.cached_status(),
         }

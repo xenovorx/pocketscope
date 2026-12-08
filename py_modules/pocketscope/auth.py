@@ -52,6 +52,7 @@ class SettingsStore:
             "show_hidden_files": False,
             "steamgriddb_api_key": "",
             "launch_presets": [],
+            "check_updates": True,
         }
 
     def load(self) -> dict[str, Any]:
@@ -112,6 +113,7 @@ class SettingsStore:
         "throttle_while_gaming": (bool, 0, 0),
         "throttle_limit_kbps": (int, 64, 10_000_000),
         "show_hidden_files": (bool, 0, 0),
+        "check_updates": (bool, 0, 0),
     }
 
     # Secrets the PWA may set or clear but never read back.

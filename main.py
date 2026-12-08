@@ -44,6 +44,8 @@ class Plugin:
             logger=decky.logger,
             plugin_dir=_PLUGIN_DIR,
         )
+        # Tell the QAM frontend (listening in definePlugin, so the panel needn't be open).
+        self.server.updater.on_update = lambda status: decky.emit("pocketscope_update", status)
         await self.server.start()
 
     async def _unload(self) -> None:
@@ -98,3 +100,19 @@ class Plugin:
             return {"ok": False, "error": "Not initialized"}
         await self.server.rotate_token()
         return {"ok": True, "state": self.server.get_state()}
+
+    async def get_update_status(self) -> dict:
+        if self.server is None:
+            return {"has_update": False, "checked_ok": False, "error": "Not initialized"}
+        return self.server.updater.cached_status()
+
+    async def check_update(self, force: bool = False) -> dict:
+        if self.server is None:
+            return {"has_update": False, "checked_ok": False, "error": "Not initialized"}
+        return await self.server.updater.check(force=bool(force))
+
+    async def prepare_update(self) -> dict:
+        """Download + verify the latest release zip; the QAM then hands Decky a file:// path."""
+        if self.server is None:
+            return {"ok": False, "error": "Not initialized"}
+        return await self.server.prepare_update()

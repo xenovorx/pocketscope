@@ -268,7 +268,7 @@ async def main() -> int:
     dl = DownloadManager(fm, jobs, settings, blocked=lambda _ip: False, game_check=lambda: False)
     srv = PocketScopeServer(settings, ROOT / "defaults" / "pwa", file_manager=fm, telemetry=hub,
                             virtual_input=fast_input(uinput), clipboard=fake_clip, jobs=jobs, downloads=dl,  # type: ignore[arg-type]
-                            steam=games, steamgriddb=sgdb)  # type: ignore[arg-type]
+                            steam=games, steamgriddb=sgdb, check_updates_on_start=False)  # type: ignore[arg-type]
     mock_runner = None
     forge = None
     fake_fp = None
