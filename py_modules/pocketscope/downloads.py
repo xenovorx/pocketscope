@@ -892,6 +892,7 @@ class DownloadManager:
         root_real, dest = self.files.resolve_safe_path(root_id, rel_dir)
         if not dest.is_dir():
             raise FileError(400, "Download folder is not a directory")
+        self.files.check_not_moving_into(dest)
         return root_real, dest
 
     @staticmethod

@@ -346,9 +346,11 @@
         );
       }
       if (entry.protected) {
-        body.appendChild(note("🔒 PocketScope protects this folder: Steam or Decky need it, so it can't be renamed or deleted here."));
+        body.appendChild(note("🔒 PocketScope protects this folder: Steam or Decky need it, so it can't be moved, renamed or deleted here."));
         return;
       }
+
+      const moveBtn = button("Move to…", "btn-secondary", () => openMoveSheet(entry, rel));
 
       const renameBtn = document.createElement("button");
       renameBtn.type = "button";
@@ -362,7 +364,73 @@
       delBtn.textContent = "Delete";
       delBtn.addEventListener("click", () => openDeleteConfirm(entry.name, rel, entry.is_dir, fsState.root));
 
-      body.append(renameBtn, delBtn);
+      body.append(moveBtn, renameBtn, delBtn);
+    });
+  }
+
+  // Move: instant on one drive (toast with Undo); to another drive it is a
+  // background job that copies first and removes the original at the end.
+  function openMoveSheet(entry, rel) {
+    const from = { root: fsState.root, path: fsState.path };
+    const dest = { root: fsState.root, path: fsState.path, free: null };
+    openSheet(`Move ${entry.name}`, (body) => {
+      const destText = el("span", "dl-dest-text");
+      const destRow = el("div", "dl-dest");
+      destRow.append(destText);
+      const msg = el("div", "fs-meta");
+      const go = button("Move here", "btn-primary", () => void doMove());
+      let moving = false;
+      // A folder can't go into itself: hide it from the list (a link to a
+      // folder moves as itself, so it may go into the folder it points to).
+      const realDir = entry.is_dir && !entry.is_symlink;
+      const picker = folderPicker(dest, renderDest, { exclude: realDir ? { root: from.root, path: rel } : null });
+      function renderDest() {
+        destText.textContent = `${rootLabel(dest.root)}${dest.path ? ` / ${dest.path}` : ""}`;
+        if (moving) return;
+        const same = dest.root === from.root && dest.path === from.path;
+        go.disabled = same;
+        setNote(msg, same ? "It is in this folder now: open the folder to move it to." : "", false);
+      }
+      async function doMove() {
+        if (moving) return;
+        moving = true;
+        go.disabled = true;
+        setNote(msg, "Moving…", false);
+        try {
+          const res = await postJson("/api/fs/move", {
+            root: from.root,
+            path: rel,
+            dest_root: dest.root,
+            dest_path: dest.path,
+          });
+          closeSheet();
+          if (res.job) {
+            jobsState.watched.add(res.job.id);
+            upsertJob(res.job);
+            showActionToast(`Moving “${entry.name}” to another drive: it copies first`, "Jobs", async () => openJobs());
+            return;
+          }
+          await loadDir(fsState.root, fsState.path);
+          const where = `${rootLabel(res.root)}${res.folder ? ` / ${res.folder}` : ""}`;
+          showActionToast(`Moved “${entry.name}” to ${where}`, "Undo", async () => {
+            await postJson("/api/fs/move", { root: res.root, path: res.path, dest_root: from.root, dest_path: from.path });
+            if (fsState.loaded) await loadDir(fsState.root, fsState.path);
+          });
+        } catch (err) {
+          moving = false;
+          renderDest();
+          setNote(msg, err.message, true);
+        }
+      }
+      renderDest();
+      body.append(
+        labelled("Move to", destRow),
+        picker.el,
+        el("p", "card-meta", "To another drive it copies first, then removes the original. Steam shortcuts and Apps that use it don't follow the move."),
+        go,
+        msg
+      );
+      void picker.show();
     });
   }
 
@@ -451,32 +519,41 @@
     window.clearTimeout(undoToast.timer);
   }
 
-  function showUndoToast(text, trashIds) {
-    const ids = (Array.isArray(trashIds) ? trashIds : [trashIds]).filter(Boolean);
+  // A toast for ~10 s with one action button (Undo, Jobs…); a failed action
+  // shows its error in the toast for 4 s.
+  function showActionToast(text, actionLabel, action) {
     hideUndoToast();
     const t = el("div", "toast");
     t.setAttribute("role", "status");
     const label = el("span", "toast-text", text);
-    const undo = button("Undo", "toast-btn", async () => {
-      undo.disabled = true;
+    const btn = button(actionLabel, "toast-btn", async () => {
+      btn.disabled = true;
+      window.clearTimeout(undoToast.timer); // the action may take a while: keep the toast for its answer
       try {
-        let lastRes = null;
-        for (const id of ids) {
-          lastRes = await postJson("/api/fs/restore", { trash_id: id });
-        }
+        await action();
         hideUndoToast();
-        if (fsState.loaded && lastRes && lastRes.root === fsState.root) await loadDir(fsState.root, fsState.path);
       } catch (err) {
         label.textContent = err.message;
-        undo.hidden = true;
+        btn.hidden = true;
         window.clearTimeout(undoToast.timer);
         undoToast.timer = window.setTimeout(hideUndoToast, 4000);
       }
     });
-    t.append(label, undo);
+    t.append(label, btn);
     document.body.appendChild(t);
     undoToast.el = t;
     undoToast.timer = window.setTimeout(hideUndoToast, 10000);
+  }
+
+  function showUndoToast(text, trashIds) {
+    const ids = (Array.isArray(trashIds) ? trashIds : [trashIds]).filter(Boolean);
+    showActionToast(text, "Undo", async () => {
+      let lastRes = null;
+      for (const id of ids) {
+        lastRes = await postJson("/api/fs/restore", { trash_id: id });
+      }
+      if (fsState.loaded && lastRes && lastRes.root === fsState.root) await loadDir(fsState.root, fsState.path);
+    });
   }
 
   async function startExtract(rel, mode) {
@@ -565,7 +642,8 @@
 
   function onJobFinished(job, prev) {
     if (!prev || !ACTIVE.has(prev.status) || ACTIVE.has(job.status)) return;
-    if (job.status === "done" && fsState.loaded && job.root === fsState.root) {
+    const movedFromHere = job.kind === "move" && (job.meta || {}).src_root === fsState.root;
+    if ((job.status === "done" || job.kind === "move") && fsState.loaded && (job.root === fsState.root || movedFromHere)) {
       void loadDir(fsState.root, fsState.path);
     }
     if (
@@ -586,6 +664,15 @@
 
   function upsertJob(job) {
     const prev = jobsState.jobs.get(job.id);
+    if (prev && (job.updated_at || 0) < (prev.updated_at || 0)) {
+      // An older snapshot: an HTTP answer (e.g. the 202 of a quick move) that
+      // lost the race with the WebSocket push of the job's end. Keep the newer
+      // one; if that end was never handled for a watched job, handle it now.
+      if (jobsState.watched.has(job.id) && ACTIVE.has(job.status) && !ACTIVE.has(prev.status)) {
+        onJobFinished(prev, job);
+      }
+      return;
+    }
     jobsState.jobs.set(job.id, job);
     onJobFinished(job, prev);
     renderJobs();
@@ -687,7 +774,7 @@
 
   function cardKey(job) {
     const m = job.meta || {};
-    return `${job.status}|${jobsState.logs.has(job.id) ? 1 : 0}|${m.pausable ? 1 : 0}${m.resumable ? 1 : 0}|${m.stage || ""}`;
+    return `${job.status}|${jobsState.logs.has(job.id) ? 1 : 0}|${m.pausable ? 1 : 0}${m.resumable ? 1 : 0}|${m.stage || ""}|${m.no_cancel ? 1 : 0}${m.indeterminate ? 1 : 0}`;
   }
 
   function renderJobCard(job) {
@@ -752,7 +839,7 @@
     if (!active && meta.resumable && RESUMABLE.has(job.status)) {
       actions.appendChild(jobAction("Resume", "btn-primary", `/api/downloads/${jid}/resume`));
     }
-    if (active) {
+    if (active && !meta.no_cancel) {
       actions.appendChild(jobAction("Cancel", "btn-danger", `/api/jobs/${jid}/cancel`));
     }
     if (job.kind === "steam_install" && active && meta.stage === "installing") {
@@ -1027,8 +1114,9 @@
     return r ? (typeof r.is_home === "boolean" ? r.is_home : r.id === "home") : rootId === "home";
   }
 
-  function folderPicker(dest, onChange) {
-    // Browse folders; the folder shown is the destination.
+  function folderPicker(dest, onChange, opts = {}) {
+    // Browse folders; the folder shown is the destination. ``opts.exclude``
+    // ({root, path}) is a folder left out of the list (Move: the folder itself).
     const wrap = el("div", "dl-picker");
     const head = el("div", "dl-picker-head");
     const rootSel = el("select", "select");
@@ -1049,7 +1137,10 @@
         const qs = new URLSearchParams({ root: dest.root, path: dest.path });
         const data = await apiJson(`/api/fs/list?${qs.toString()}`);
         dest.free = data.disk ? data.disk.free_bytes : null;
-        const dirs = (data.entries || []).filter((e) => e.is_dir);
+        const ex = opts.exclude;
+        const dirs = (data.entries || []).filter(
+          (e) => e.is_dir && !(ex && ex.root === dest.root && joinRelPath(dest.path, e.name) === ex.path)
+        );
         list.replaceChildren();
         if (!dirs.length) list.appendChild(el("div", "fs-meta", "No subfolders."));
         for (const d of dirs) {

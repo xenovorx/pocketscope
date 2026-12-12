@@ -636,6 +636,7 @@ class ArchiveJobManager:
             _find_extractor(kind)
 
         dest_parent = archive_path.parent
+        self.file_manager.check_not_moving(archive_path)
 
         def rel_of(p: Path) -> str:
             rel = os.path.relpath(p, root_real)

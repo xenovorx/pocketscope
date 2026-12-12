@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import pwd
 import re
@@ -150,6 +151,27 @@ class FileRoot:
     path: Path
 
 
+@dataclass(frozen=True)
+class MovePlan:
+    """A checked move: ``src`` (a link is moved as itself) into ``dest_dir``."""
+
+    src: Path
+    dest_dir: Path
+    src_root: str
+    src_rel: str
+    dest_root: str
+    dest_rel: str  # the destination folder, relative to dest_root
+    is_dir: bool
+
+    @property
+    def dest(self) -> Path:
+        return self.dest_dir / self.src.name
+
+    @property
+    def dest_item_rel(self) -> str:
+        return "/".join(p for p in (self.dest_rel, self.src.name) if p)
+
+
 def is_archive_name(name: str) -> bool:
     """Return True if filename matches a supported archive extension."""
     lower = name.lower()
@@ -256,6 +278,10 @@ class FileManager:
         # Hooks for tests (other filesystems are hard to fake otherwise).
         self._st_dev: Callable[[str], int] = lambda p: os.stat(p).st_dev
         self._ismount: Callable[[str], bool] = os.path.ismount
+        self._rename: Callable[[Path, Path], None] = os.rename
+        # Running moves to another drive: job id -> (source, destination item),
+        # absolute paths. Nothing else may touch them until the job ends.
+        self.moving: dict[str, tuple[str, str]] = {}
 
     @property
     def show_hidden(self) -> bool:
@@ -277,6 +303,29 @@ class FileManager:
         real = _real(target)
         if real and is_protected(real, protected if protected is not None else self.protected()):
             raise FileError(403, PROTECTED_MESSAGE)
+
+    @staticmethod
+    def _overlap(a: str, b: str) -> bool:
+        return a == b or a.startswith(b.rstrip("/") + "/") or b.startswith(a.rstrip("/") + "/")
+
+    def check_not_moving(self, *paths: str | os.PathLike[str]) -> None:
+        """409 when a path is, contains or is inside an item a running move
+        copies from or into (its original would be deleted, or the copy lost)."""
+        for path in paths:
+            p = str(path)
+            for src, dest in self.moving.values():
+                if self._overlap(p, src) or self._overlap(p, dest):
+                    name = os.path.basename(src)
+                    raise FileError(409, f"“{name}” is being moved right now: wait until that job is done")
+
+    def check_not_moving_into(self, folder: str | os.PathLike[str]) -> None:
+        """409 when new files in ``folder`` would land inside a running move."""
+        f = str(folder)
+        for src, dest in self.moving.values():
+            for busy in (src, dest):
+                if f == busy or f.startswith(busy.rstrip("/") + "/"):
+                    name = os.path.basename(src)
+                    raise FileError(409, f"“{name}” is being moved right now: wait until that job is done")
 
     def current_roots(self) -> list[FileRoot]:
         if self._explicit_roots is not None:
@@ -502,6 +551,7 @@ class FileManager:
         dest = parent / clean_name
         if dest.exists() or dest.is_symlink():
             raise FileError(409, f"Already exists: {clean_name}")
+        self.check_not_moving(dest)
         try:
             dest.mkdir(parents=False, exist_ok=False)
         except OSError as exc:
@@ -521,6 +571,7 @@ class FileManager:
         dest = src.parent / clean_new
         if dest.exists() or dest.is_symlink():
             raise FileError(409, f"Already exists: {clean_new}")
+        self.check_not_moving(src, dest)
         try:
             os.rename(src, dest)
         except OSError as exc:
@@ -528,6 +579,68 @@ class FileManager:
         parts = self.normalize_rel_path(rel_path)
         parts[-1] = clean_new
         return {"ok": True, "path": "/".join(parts)}
+
+    def root_label(self, root_id: str) -> str:
+        for root in self.current_roots():
+            if root.id == root_id:
+                return root.label
+        return root_id
+
+    def plan_move(self, root_id: str, rel_path: str, dest_root_id: str, dest_rel: str) -> MovePlan:
+        """Check a move of root_id/rel_path into the folder dest_root_id/dest_rel
+        (same rules as Rename: protected items stay, nothing is overwritten)."""
+        _, src = self.resolve_safe_path(root_id, rel_path, follow_final_symlink=False)
+        if not (src.exists() or src.is_symlink()):
+            raise FileError(404, "Source path not found")
+        if src.name.startswith(".pocketscope-"):
+            raise FileError(400, "PocketScope is using this item")
+        self._check_not_protected(src)
+        if not os.access(src.parent, os.W_OK | os.X_OK):
+            raise FileError(403, "PocketScope can't remove things from this folder, so it can't move them out")
+        is_dir = src.is_dir() and not src.is_symlink()
+        if is_dir:
+            try:
+                other_drive = os.lstat(src).st_dev != os.lstat(src.parent).st_dev or os.path.ismount(src)
+            except OSError as exc:
+                raise FileError(500, f"Cannot inspect “{src.name}”: {exc.strerror or exc}") from exc
+            if other_drive:
+                raise FileError(400, "This is a drive or volume of its own (a mount point): it can't be moved")
+        _, dest_dir = self.resolve_safe_path(dest_root_id, dest_rel)
+        if not dest_dir.exists():
+            raise FileError(404, "The destination folder is gone")
+        if not dest_dir.is_dir():
+            raise FileError(400, "The destination is not a folder")
+        if not os.access(dest_dir, os.W_OK | os.X_OK):
+            raise FileError(403, "PocketScope can't write to that folder")
+        if str(dest_dir) == (_real(src.parent) or str(src.parent)):
+            raise FileError(400, "It is already in that folder")
+        if is_dir:
+            src_real = _real(src) or str(src)
+            if str(dest_dir) == src_real or str(dest_dir).startswith(src_real.rstrip("/") + "/"):
+                raise FileError(400, "A folder can't be moved into itself")
+        if os.path.lexists(dest_dir / src.name):
+            raise FileError(409, f"“{src.name}” already exists in that folder")
+        self.check_not_moving(src, dest_dir / src.name)
+        return MovePlan(
+            src=src,
+            dest_dir=dest_dir,
+            src_root=self._find_root(root_id).id,
+            src_rel="/".join(self.normalize_rel_path(rel_path)),
+            dest_root=self._find_root(dest_root_id).id,
+            dest_rel="/".join(self.normalize_rel_path(dest_rel)),
+            is_dir=is_dir,
+        )
+
+    def move(self, plan: MovePlan) -> dict[str, Any] | None:
+        """Move on one drive (instant). None when the destination is on
+        another drive: that needs a copy (``MoveJobManager``)."""
+        try:
+            self._rename(plan.src, plan.dest)
+        except OSError as exc:
+            if exc.errno == errno.EXDEV:
+                return None
+            raise FileError(500, f"Move failed: {exc.strerror or exc}") from exc
+        return {"ok": True, "root": plan.dest_root, "path": plan.dest_item_rel, "folder": plan.dest_rel}
 
     def delete(self, root_id: str, rel_path: str, permanent: bool = False) -> dict[str, Any]:
         """Delete a file, symlink, or directory inside root_id: into the Trash
@@ -538,6 +651,7 @@ class FileManager:
         if not (target.exists() or target.is_symlink()):
             raise FileError(404, "Path not found")
         self._check_not_protected(target)
+        self.check_not_moving(target)
         if not permanent:
             return self.trash(target)
         try:
@@ -797,6 +911,7 @@ class FileManager:
         clean = self.validate_name(os.path.basename(str(filename)))
         if not target_dir.is_dir():
             raise FileError(400, "Upload destination is not a directory")
+        self.check_not_moving(target_dir / clean)
         self.check_free_space(target_dir)
 
         part_name = f".{clean}.{secrets.token_hex(4)}.pocketscope.part"

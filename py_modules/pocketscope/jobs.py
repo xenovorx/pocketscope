@@ -665,6 +665,9 @@ class JobManager:
     def save_soon(self) -> None:
         self._save_soon()
 
+    def save_now(self) -> None:
+        self._save_now()
+
     def create(
         self,
         kind: str,

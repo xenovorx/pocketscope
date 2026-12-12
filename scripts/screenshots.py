@@ -404,9 +404,10 @@ async def main() -> int:
                 await check_9a(js, shot, tab, home, games, sgdb, uinput)
                 await check_9d(js, shot, tab, forge, fake_fp, home, games)
                 await check_launch_options(js, shot, tab, games, fake_clip)
+                await check_move(js, shot, tab, home, tmp / "sd-card", fm)
                 if console_errors:
                     raise RuntimeError(f"console errors: {console_errors}")
-                print("8a + 9a + 9d + launch_options check: OK, no JS errors")
+                print("8a + 9a + 9d + launch_options + move check: OK, no JS errors")
     finally:
         stop.set()
         anim.cancel()
@@ -418,6 +419,99 @@ async def main() -> int:
             await mock_runner.cleanup()
         shutil.rmtree(tmp, ignore_errors=True)
     return 0
+
+
+async def check_move(js: Any, shot: Any, tab: Any, home: Path, drive: Path, fm: FileManager) -> None:
+    """Files → Move to…: same drive with Undo, then a folder to the "SD Card"
+    as a move job (the demo drives share one filesystem, so EXDEV is faked)."""
+    import errno
+    import os
+
+    def expect(cond: bool, what: str) -> None:
+        if not cond:
+            raise AssertionError(what)
+        print(f"  ok: {what}")
+
+    write(home / "Downloads" / "Retro Pack" / "bin" / "retro.AppImage", b"\x7fELF" + b"\0" * 50_000)
+    write(home / "Downloads" / "Retro Pack" / "readme.txt", b"hi")
+    (home / "Downloads" / "Mods").mkdir(exist_ok=True)
+    os.chmod(home / "Downloads" / "Retro Pack" / "bin" / "retro.AppImage", 0o755)
+    await js(_JS_HELPERS)
+    await js("document.getElementById('fs-sheet-close').click(); if (!document.getElementById('jobs-backdrop').hidden) document.getElementById('jobs-close').click(); true")
+    await tab("files", 0.3)
+    await js("document.querySelector('#fs-breadcrumbs button')?.click()")
+    await asyncio.sleep(0.5)
+    await js("__t.click('#fs-list .fs-row-main', 'Downloads')")
+    await asyncio.sleep(0.5)
+
+    # Same drive: README.txt → Home / Games, then Undo.
+    await js("__t.rowMore('README.txt')")
+    await asyncio.sleep(0.3)
+    await js("__t.click('#fs-sheet-body button', 'Move to…')")
+    await asyncio.sleep(0.6)
+    expect(await js("__t.sheet()") == "Move README.txt", "Move sheet opens")
+    expect("It is in this folder now" in await js("__t.sheetText()"), "same folder: hint shown")
+    expect(await js("Array.from(document.querySelectorAll('#fs-sheet-body button')).find((b) => b.textContent === 'Move here').disabled"),
+           "same folder: Move here disabled")
+    await js("__t.click('#fs-sheet-body .dl-picker button', 'Up')")
+    await asyncio.sleep(0.5)
+    await js("__t.click('#fs-sheet-body .dl-picker-list button', 'Games')")
+    await asyncio.sleep(0.5)
+    expect("Home / Games" in await js("__t.sheetText()"), "destination shows Home / Games")
+    await shot("move-sheet")
+    await js("__t.click('#fs-sheet-body button', 'Move here')")
+    await asyncio.sleep(0.6)
+    expect((home / "Games" / "README.txt").exists() and not (home / "Downloads" / "README.txt").exists(),
+           "README.txt moved to Games")
+    toast = await js("document.querySelector('.toast')?.innerText || ''")
+    expect("Moved “README.txt” to Home / Games" in toast, f"toast says where: {toast!r}")
+    expect("README.txt" not in await js("__t.names()"), "Downloads list refreshed")
+    await js("__t.click('.toast button', 'Undo')")
+    await asyncio.sleep(0.6)
+    expect((home / "Downloads" / "README.txt").exists(), "Undo moved it back")
+    expect("README.txt" in await js("__t.names()"), "list shows it again")
+
+    # Another drive: Retro Pack → SD Card / Games as a job.
+    real_rename = fm._rename
+
+    def exdev(src: Path, dst: Path) -> None:
+        if str(dst).startswith(str(drive)):
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        real_rename(src, dst)
+
+    fm._rename = exdev  # type: ignore[method-assign]
+    await js("__t.rowMore('Retro Pack')")
+    await asyncio.sleep(0.3)
+    await js("__t.click('#fs-sheet-body button', 'Move to…')")
+    await asyncio.sleep(0.6)
+    picker = await js("Array.from(document.querySelectorAll('#fs-sheet-body .dl-picker-list button')).map((b) => b.textContent)")
+    expect(any("Mods" in b for b in picker) and not any("Retro Pack" in b for b in picker),
+           f"the folder itself is not offered, its sibling is: {picker}")
+    await js("(() => { const s = document.querySelector('#fs-sheet-body .dl-picker select'); s.value = 'sd-card'; s.dispatchEvent(new Event('change')); })()")
+    await asyncio.sleep(0.5)
+    await js("__t.click('#fs-sheet-body .dl-picker-list button', 'Games')")
+    await asyncio.sleep(0.4)
+    expect("SD Card / Games" in await js("__t.sheetText()"), "destination shows SD Card / Games")
+    await js("__t.click('#fs-sheet-body button', 'Move here')")
+    for _ in range(50):
+        await asyncio.sleep(0.2)
+        if (drive / "Games" / "Retro Pack").exists() and not (home / "Downloads" / "Retro Pack").exists():
+            break
+    fm._rename = real_rename  # type: ignore[method-assign]
+    expect((drive / "Games" / "Retro Pack" / "bin" / "retro.AppImage").stat().st_size == 50_004, "copied to the SD card")
+    expect(os.access(drive / "Games" / "Retro Pack" / "bin" / "retro.AppImage", os.X_OK), "AppImage still executable")
+    expect(not (home / "Downloads" / "Retro Pack").exists(), "original removed")
+    expect(not list(drive.rglob(".pocketscope-*")), "no staging folder left")
+    await asyncio.sleep(0.4)
+    expect("Retro Pack" not in await js("__t.names()"), "Downloads list refreshed after the job")
+    await js("__t.click('.toast button', 'Jobs')")
+    await asyncio.sleep(0.5)
+    card = await js("Array.from(document.querySelectorAll('.job-card')).map((c) => c.innerText).find((t) => t.includes('Move Retro Pack')) || ''")
+    expect("Moved to SD Card / Games" in card and "Cancel" not in card, f"job card done: {card!r}")
+    await shot("move-job")
+    await js("__t.click('.job-card button', 'Open folder')")
+    await asyncio.sleep(0.6)
+    expect("Retro Pack" in await js("__t.names()"), "Open folder shows it on the SD card")
 
 
 async def check_8a(js: Any, shot: Any, tab: Any, home: Path) -> None:

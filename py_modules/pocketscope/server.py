@@ -23,6 +23,7 @@ from .auth import PinRateLimiter, SessionSigner, SettingsStore, is_same_origin
 from . import flatpaks as flatpak_routes
 from .files import FileError, FileManager
 from .jobs import IdleInhibitor, JobManager
+from .moves import NO_CANCEL_MESSAGE, MoveJobManager
 from .net import list_interfaces
 from .steam_cef import SteamError
 from .steam_games import ART_KINDS, SteamGames
@@ -143,6 +144,7 @@ class PocketScopeServer:
         )
         self.jobs.add_listener(self._push_job)
         self.archives = ArchiveJobManager(self.files, self.jobs)
+        self.moves = MoveJobManager(self.files, self.jobs)
         self.downloads = downloads or DownloadManager(
             self.files, self.jobs, self.settings, plugin_dir=plugin_dir, logger=self.logger
         )
@@ -192,6 +194,7 @@ class PocketScopeServer:
         app.router.add_get("/api/fs/download", self._handle_fs_download)
         app.router.add_post("/api/fs/mkdir", self._handle_fs_mkdir)
         app.router.add_post("/api/fs/rename", self._handle_fs_rename)
+        app.router.add_post("/api/fs/move", self._handle_fs_move)
         app.router.add_post("/api/fs/delete", self._handle_fs_delete)
         app.router.add_post("/api/fs/restore", self._handle_fs_restore)
         app.router.add_get("/api/fs/trash", self._handle_fs_trash)
@@ -504,6 +507,26 @@ class PocketScopeServer:
         except FileError as exc:
             return web.json_response(exc.payload(), status=exc.status)
 
+    async def _handle_fs_move(self, request: web.Request) -> web.StreamResponse:
+        """Move into another folder: instant on one drive (200), a ``move``
+        job when the destination is on another drive (202 + ``job``)."""
+        try:
+            body = await self._read_json_body(request)
+            plan = self.files.plan_move(
+                str(body.get("root", "")),
+                str(body.get("path", "")),
+                str(body.get("dest_root", "")),
+                str(body.get("dest_path", "")),
+            )
+            self.moves.check_jobs_not_using(plan)
+            res = self.files.move(plan)
+            if res is not None:
+                return web.json_response(res, headers={"Cache-Control": "no-store"})
+            job = await self.moves.start_move(plan)
+            return web.json_response({"job": job}, status=202, headers={"Cache-Control": "no-store"})
+        except FileError as exc:
+            return web.json_response(exc.payload(), status=exc.status)
+
     async def _handle_fs_delete(self, request: web.Request) -> web.StreamResponse:
         try:
             body = await self._read_json_body(request)
@@ -576,8 +599,11 @@ class PocketScopeServer:
 
     async def _handle_job_cancel(self, request: web.Request) -> web.StreamResponse:
         job_id = request.match_info.get("job_id", "")
-        if self.jobs.get(job_id) is None:
+        job = self.jobs.get(job_id)
+        if job is None:
             return web.json_response({"error": "Job not found"}, status=404)
+        if (job.get("meta") or {}).get("no_cancel") and job.get("status") in ("queued", "running"):
+            return web.json_response({"error": NO_CANCEL_MESSAGE}, status=409)
         if not self.jobs.cancel(job_id):
             return web.json_response({"error": "Job is not running"}, status=409)
         return web.json_response({"ok": True, "job": self.jobs.get(job_id)}, headers={"Cache-Control": "no-store"})
